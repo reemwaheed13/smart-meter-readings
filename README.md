@@ -101,8 +101,9 @@ requirements.txt   exact pinned versions (flwr pinned: SecAgg+ APIs change betwe
 data/              raw dataset files (gitignored, download locally)
 train/             Flower FedSGD: client, strategy, server/client apps, recorder, entry point (train.run),
                    calibration (train.calibrate, train.freeze_calibration)
-attacks/           learned inverter, TS-Inverse (ts_inverse.py, reproduce_ts_inverse.py; CC BY-SA 4.0, see
-                   LICENSE-THIRD-PARTY), aux_gradients.py (shared); recording.py loads and checks a recording
+attacks/           learned inverter, TS-Inverse (ts_inverse.py, ts_inverse_batch.py, reproduce_ts_inverse.py;
+                   CC BY-SA 4.0, see LICENSE-THIRD-PARTY), aux_gradients.py (shared); recording.py loads and checks
+                   a recording; pipeline.py runs both attacks (shards, workers); bench.py times TS-Inverse
 eval/              blind guess, scoring, result tables and figures (see "Evaluation")
 recordings/        attack recordings (gitignored; they go to the shared Drive, never git)
 logs/              per-round CSV logs and test error (gitignored)
@@ -400,6 +401,71 @@ P = 10,416 → 768 → 512 residual MLP with two branches (35.5M weights), train
 in batches of 32. On a single CPU core that takes most of an attack, while the 5,001 gradient-matching steps on the
 tiny forecasting model take seconds. That is why `table2_config` (no inversion model) is fast and `ts_inverse_b1` is
 slow. It is trained once per recording (not per house) and once per reproduction seed.
+
+## Attack speed
+
+Nothing about the attack changes: the same steps (`base_steps × windows × step_multiplier`: 20,000 per house at
+levels 1–2, 20,000·n at level 3), restarts, houses, recordings, seeds and scoring. Only how the steps are run does.
+The forecasting model is tiny (P = 10,416), so a sequential TS-Inverse step (5–8 ms on a T4) is per-step overhead,
+not compute. Three things remove it:
+
+* **Batched** (`attacks/ts_inverse_batch.py`; `attacks.ts_inverse --batched`, `attacks.pipeline --batched`, the
+  gate's default). Independent inversions of the same shape share one optimisation: at levels 1–2 the n houses of a
+  recording, at level 3 the level-3 recordings with the same n (different runs and rounds, so different weights).
+  Each inversion keeps its own model gradient (`torch.func.functional_call` + `grad`, vmapped), gradient distance,
+  regularisers, quantile bounds from its own inversion-model prediction, input-gradient sign, clamp schedule, Adam
+  state and learning rate, `ReduceLROnPlateau` (one real torch scheduler each), init seed and restarts (the
+  lowest-gradient-loss restart per inversion). It writes the same parts (`house_{h}.pt`, `level3.pt`, now also
+  recording `wall_s`, `mode` and `batch`) and outputs, and skips any batch member whose part exists.
+* **Workers** (`attacks.pipeline --workers W`, the notebooks' `WORKERS`). W TS-Inverse processes on the one GPU, each
+  with its own recordings (`assign_workers`: level-1/2 recordings one by one, level-3 batches whole), plus one
+  trainer process that builds each recording's aux set, trains its inversion model (the workers wait for that part)
+  and runs the learned inverter, so the trainings overlap with the attacks.
+* **Shards** (`--shard i --num-shards N`, the notebooks' `SHARD` / `NUM_SHARDS`). Recording j of the name-sorted list
+  goes to shard j mod N: disjoint, deterministic, every recording exactly once. Each account mounts the same
+  `MyDrive/smart-meter-fl` (a Drive shortcut to the shared folder, named `smart-meter-fl`, in its own My Drive) and
+  writes only its own recordings' files and its own aux cache (`aux_cache/shard{i}of{N}`). `eval.score_all` refuses
+  to score while any recording lacks an output (`--only`, `--allow-missing` to narrow or override), and the
+  notebooks' scoring and gate cells wait until every output is in.
+
+**Equivalence** (`tests/test_ts_inverse_batch.py`). In float64, batched and sequential agree at every one of 50
+steps, at every level (5 houses at levels 1–2; two stacked n = 5 recordings at level 3), to 1e-10 of each quantity's
+scale (measured ≤ 1e-15): losses, raw gradients, windows. That checks the algorithm. In float32 (the experiment's
+dtype) they agree to 1e-5 (measured ≤ 3.4e-7) until the first *kink crossing*: the batched backward sums in another
+order (~1e-7), so a quantity within rounding of a non-differentiable point (a coordinate of the L1 distance
+`|view − target|`, a relu of the bounds, the trend's `|·|`, a sign at 0) can fall on the other side of it on one
+path. Same windows and loss, another subgradient; after that the trajectories part. Over 50 steps on the fake data
+the first crossing came at step 25–32 at levels 1–2 and not at all at level 3. Over the full length they reach the same
+scored sMAPE within the sequential path's own spread (`test_full_length_same_scored_smape`, below). CUDA graphs
+(`--cuda-graphs`, capturing one batched step) stay off unless the GPU versions of these tests pass on the runtime.
+
+**Full-length tolerance.** It comes from the sequential path alone: the largest difference between any two of five
+full-length sequential runs of the same fake recording. S1 and S2 are two unperturbed reruns; U0–U2 have the observed
+view moved by one float32 ulp per coordinate (random direction). The two reruns differ at level 1 because the inversion
+model's training is not bit-reproducible on a multi-threaded CPU: within a process the first training differs from
+later ones, and the first differs between processes, while with one thread every training is bit-identical
+(float-order nondeterminism in the threaded kernels; every random draw is seeded). Level 1: n = 5, 20,000 steps per
+house; level 3: n = 2, 40,000 steps. sMAPE in percentage points, (largest per-house |difference|, |difference of
+means|):
+
+| Pair | Level 1 | Level 3 |  | Pair | Level 1 | Level 3 |
+|---|---|---|---|---|---|---|
+| S1–S2 | 0.35, 0.15 | 0.00, 0.00 | | U0–U1 | 1.25, 0.06 | 0.48, 0.43 |
+| S1–U0 | 1.62, 0.13 | 0.43, 0.40 | | U0–U2 | 0.77, 0.28 | 0.08, 0.03 |
+| S1–U1 | 2.41, 0.18 | 0.91, 0.83 | | U1–U2 | 1.14, 0.23 | 0.41, 0.39 |
+| S1–U2 | 2.19, 0.41 | 0.50, 0.43 | | **tolerance** (max) | **2.41, 0.41** | **0.91, 0.83** |
+| S2–U0 | 1.36, 0.02 | 0.43, 0.40 | | batched–S1 | 1.50, 0.11 | 0.41, 0.40 |
+| S2–U1 | 2.15, 0.03 | 0.91, 0.83 | | batched–S2 | 1.24, 0.04 | 0.41, 0.40 |
+| S2–U2 | 1.93, 0.26 | 0.50, 0.43 | | batched–U0 | 0.20, 0.02 | 0.05, 0.00 |
+| | | | | batched–U1 | 1.08, 0.07 | 0.53, 0.43 |
+| | | | | batched–U2 | 0.69, 0.30 | 0.12, 0.04 |
+
+Batched is within the sequential spread against every sequential run (worst: level 1 1.50 / 0.30, level 3
+0.53 / 0.43). The test runs level 1 with these level-1 tolerances; both attacks also beat the blind guess on every house.
+
+**Benchmark**: `python -m attacks.bench --n 20 --steps 500` (the first cell after setup in both attack notebooks)
+times one synthetic n = 20 level-1 recording sequentially and batched (and with CUDA graphs on cuda) and prints
+ms per step and the speedup on the current runtime.
 
 ## Aux set (shared by both attacks)
 

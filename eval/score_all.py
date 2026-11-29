@@ -11,6 +11,12 @@ INPUTS
             levels 1-2:  [n, 4, 96]   (house i's 4 rebuilt windows, any order)
             level 3   :  [4n, 96]     (all rebuilt windows from the aggregate, any order)
 
+COMPLETENESS
+    Scoring refuses to start (exit 2) while any recording in --recordings lacks an output of any attack found in
+    --attacks (missing_outputs): with the attacks sharded over several Colab accounts (attacks.pipeline --shard),
+    a missing file means a shard has not finished. --only STEM ... limits the check to those recordings (the
+    level-1 gate's 27); --allow-missing scores whatever is there.
+
 OUTPUTS (in --out)
     per_house.csv   one row per house per recording per attack (all scores)
     per_day.csv     one row per day: home/away labels (for balanced accuracy)
@@ -110,6 +116,18 @@ def recording_for(attack_output, recordings_dir):
     return stem, attack, os.path.join(str(recordings_dir), stem + ".pt")
 
 
+def missing_outputs(recordings_dir, attacks_dir, stems=None, attacks=None):
+    """[(recording stem, attack)] with no attacks_dir/<stem>__<attack>.pt, for every recording in recordings_dir
+    (L*_r*.pt; or only `stems`) and every attack (default: each attack with at least one output in attacks_dir)."""
+    if stems is None:
+        stems = sorted(os.path.basename(p)[:-3] for p in glob.glob(os.path.join(str(recordings_dir), "L*_r*.pt")))
+    if attacks is None:
+        attacks = sorted({os.path.basename(p)[:-3].split("__")[1]
+                          for p in glob.glob(os.path.join(str(attacks_dir), "*__*.pt"))})
+    return [(s, a) for s in stems for a in attacks
+            if not os.path.exists(os.path.join(str(attacks_dir), f"{s}__{a}.pt"))]
+
+
 # (column prefix, higher is better?)
 SCORES = [("smape", False), ("rise_err", False), ("peak_err", False), ("away_acc", True)]
 
@@ -156,11 +174,21 @@ def main(argv=None):
     ap.add_argument("--attacks", default="attack_outputs")
     ap.add_argument("--out", default="results")
     ap.add_argument("--blind", default="weekday", choices=["weekday", "same_date"])
+    ap.add_argument("--only", nargs="+", default=None, metavar="STEM",
+                    help="check completeness for these recordings only (default: every recording in --recordings)")
+    ap.add_argument("--allow-missing", action="store_true", help="score even if some outputs are missing")
     args = ap.parse_args(argv)
 
     outs = sorted(glob.glob(os.path.join(args.attacks, "*__*.pt")))
     if not outs:
         sys.exit(f"No attack outputs found in {args.attacks}")
+    missing = missing_outputs(args.recordings, args.attacks, args.only)
+    if missing and not args.allow_missing:
+        recs = sorted({s for s, _ in missing})
+        print(f"error: {len(missing)} attack outputs missing for {len(recs)} recordings (a shard not finished?), "
+              f"e.g. {', '.join(f'{s}__{a}.pt' for s, a in missing[:5])}. Not scoring; --allow-missing overrides.",
+              file=sys.stderr)
+        sys.exit(2)
     all_h, all_d, all_w = [], [], []
     for path in outs:
         stem, attack, rec_path = recording_for(path, args.recordings)

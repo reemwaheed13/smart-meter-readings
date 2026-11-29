@@ -16,15 +16,30 @@ The learned inverter's same-date priors need the attacker pool's daily means (ev
 share them through a file in AUX_CACHE (SMART_METER_BASELINE_CACHE), so they are computed once per run, not once per
 recording; drop_aux leaves that file alone.
 
+Faster options (the attack itself is unchanged; README, "Attack speed"):
+  --batched       TS-Inverse through attacks/ts_inverse_batch.py: a recording's houses in one optimisation.
+  --workers W     W TS-Inverse worker processes on the one GPU (each its own disjoint recordings, batched; level-3
+                  recordings with the same n batched together) plus one more process that, recording by recording,
+                  builds the aux set, trains the inversion model (TS-Inverse's workers wait for it) and runs the
+                  learned inverter, so the trainings overlap with the attacks. The aux set is dropped once the
+                  inversion model and the learned inverter are both done (TS-Inverse needs only the inversion model).
+  --shard i --num-shards N   only this shard's recordings (shard_recordings: recording j of the name-sorted list
+                  goes to shard j % N), so N Colab accounts can share one Drive folder: each writes only its own
+                  recordings' files (and its own aux cache). eval.score_all refuses to score until every shard is in.
+
 Used by notebooks/attack_ts_inverse.ipynb (every recording in the grid's recordings/) and by the level-1 gate
 (eval.gate_level1, its 27 recordings).
 """
 from __future__ import annotations
 
 import argparse
+import functools
+import json
 import os
+import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -63,14 +78,84 @@ def drop_aux(recording: str | Path, aux_cache: str | Path) -> list[Path]:
     return gone
 
 
+def shard_recordings(recordings: list, shard: int = 0, num_shards: int = 1) -> list[Path]:
+    """This shard's recordings: recording j of the list sorted by file name goes to shard j % num_shards. The N
+    shards are disjoint and together cover every recording exactly once; the split depends only on the names."""
+    if num_shards < 1 or not 0 <= shard < num_shards:
+        raise ValueError(f"need 0 <= shard < num_shards, got shard {shard}, num_shards {num_shards}")
+    ordered = sorted((Path(p) for p in recordings), key=lambda p: p.name)
+    if len({p.name for p in ordered}) != len(ordered):
+        raise ValueError("two recordings have the same file name")
+    return [p for j, p in enumerate(ordered) if j % num_shards == shard]
+
+
+def shard_aux_cache(aux_cache: str | Path, shard: int = 0, num_shards: int = 1) -> Path:
+    """The shard's own aux cache (the folder itself when there is one shard), so shards never write the same file."""
+    return Path(aux_cache) if num_shards == 1 else Path(aux_cache) / f"shard{shard}of{num_shards}"
+
+
+_NAME = re.compile(r"^L(\d)_eps[^_]+_n(\d+)_nb(\d+)_r(\d+)$")
+
+
+def level_and_n(recording: str | Path) -> tuple[int, int]:
+    """(level, n) from a recording name L{level}_eps{eps}_n{n}_nb{k}_r{round}.pt."""
+    m = _NAME.match(Path(recording).stem)
+    if not m:
+        raise ValueError(f"not a recording name: {Path(recording).name}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def assign_workers(recordings: list, workers: int, max_batch: int = 0) -> list[list[Path]]:
+    """Split TS-Inverse's recordings over `workers` processes, deterministically and disjointly. Units: each level-1
+    or level-2 recording (one batch of its houses, ~20,000 steps), and the level-3 recordings grouped by n in chunks
+    of max_batch (0: all of one n; one batch, 20,000 * n steps). Largest units first, each to the least-loaded worker
+    (ties: the lowest index). Each worker's list keeps the name order."""
+    units = []
+    l3 = {}
+    for p in sorted((Path(r) for r in recordings), key=lambda p: p.name):
+        level, n = level_and_n(p)
+        if level == 3:
+            l3.setdefault(n, []).append(p)
+        else:
+            units.append((1, [p]))
+    for n, ps in sorted(l3.items()):
+        size = max_batch if max_batch and max_batch > 0 else len(ps)
+        units += [(n, ps[i:i + size]) for i in range(0, len(ps), size)]
+    load, out = [0] * workers, [[] for _ in range(workers)]
+    for cost, ps in sorted(units, key=lambda u: (-u[0], u[1][0].name)):
+        k = min(range(workers), key=lambda i: (load[i], i))
+        load[k] += cost
+        out[k] += ps
+    return [sorted(ps, key=lambda p: p.name) for ps in out]
+
+
+def ts_args(batched: bool = False, cuda_graphs: bool = False, max_batch: int = 0) -> list[str]:
+    """Extra attacks.ts_inverse flags for the batched path."""
+    if not batched:
+        if cuda_graphs or max_batch:
+            raise ValueError("cuda_graphs and max_batch need batched")
+        return []
+    return ["--batched"] + (["--cuda-graphs"] if cuda_graphs else []) + (["--max-batch", str(max_batch)] if max_batch else [])
+
+
+def child_env(aux_cache: str | Path) -> dict:
+    """The attack processes' environment: the shared daily-means cache, unbuffered output, the repository importable.
+    They run in the current directory, so they read the same config.yaml as this process (common.load_config looks
+    there first, then in the repository)."""
+    pypath = os.pathsep.join(x for x in (str(_REPO_ROOT), os.environ.get("PYTHONPATH", "")) if x)
+    return {**os.environ, baseline.CACHE_ENV: str(aux_cache), "PYTHONUNBUFFERED": "1", "PYTHONPATH": pypath}
+
+
 def run_subprocess(attack: str, recording: str | Path, out: str | Path, aux_cache: str | Path,
-                   device: str = "auto") -> bool:
-    """One attack on one recording in its own process; prints its last progress line, or its tail on failure."""
+                   device: str = "auto", ts_flags: list[str] | tuple = ()) -> bool:
+    """One attack on one recording in its own process; prints its last progress line, or its tail on failure.
+    ts_flags: extra attacks.ts_inverse flags (ts_args), TS-Inverse only."""
     module = dict(ATTACKS)[attack]
     t0 = time.time()
+    extra = list(ts_flags) if attack == "tsinverse" else []
     r = subprocess.run([sys.executable, "-m", module, "--recording", str(recording), "--out", str(out),
-                        "--aux-cache", str(aux_cache), "--device", device], cwd=_REPO_ROOT, capture_output=True,
-                       text=True, env={**os.environ, baseline.CACHE_ENV: str(aux_cache)})
+                        "--aux-cache", str(aux_cache), "--device", device, *extra], cwd=os.getcwd(),
+                       capture_output=True, text=True, env=child_env(aux_cache))
     last = [line for line in r.stdout.splitlines() if line.startswith("[")][-1:]
     print(f"    {attack:10s} {time.time() - t0:6.0f}s " + (last[0] if last else ""), flush=True)
     if r.returncode:
@@ -81,11 +166,19 @@ def run_subprocess(attack: str, recording: str | Path, out: str | Path, aux_cach
 Runner = Callable[..., bool]   # (attack, recording, out, aux_cache, device) -> success
 
 
-def attack_all(recordings: list, out: str | Path, aux_cache: str | Path, runner: Runner = run_subprocess,
-               device: str | None = "auto") -> dict:
+def attack_all(recordings: list, out: str | Path, aux_cache: str | Path, runner: Runner | None = None,
+               device: str | None = "auto", batched: bool = False, cuda_graphs: bool = False, max_batch: int = 0,
+               workers: int = 0) -> dict:
     """Both attacks on every recording (skipping finished ones) on `device` (auto: cuda if available); drops
-    each recording's aux set once both are finished.
+    each recording's aux set once both are finished. batched: TS-Inverse's batched path; workers > 0: the
+    parallel layout (attack_parallel, always batched).
     Returns {"failed": {attack: [recording names]}, "ran": [(name, attack)], "skipped": [...], "device": str}."""
+    if workers and workers > 0:
+        if runner is not None:
+            raise ValueError("workers > 0 runs its own processes; no runner")
+        return attack_parallel(recordings, out, aux_cache, device, workers, cuda_graphs, max_batch)
+    if runner is None:
+        runner = functools.partial(run_subprocess, ts_flags=ts_args(batched, cuda_graphs, max_batch))
     dname = aux_gradients.device_name(aux_gradients.attack_device(device))
     print(f"attack device: {dname}", flush=True)
     failed = {a: [] for a, _ in ATTACKS}
@@ -110,18 +203,148 @@ def attack_all(recordings: list, out: str | Path, aux_cache: str | Path, runner:
     return {"failed": failed, "ran": ran, "skipped": skipped, "device": dname}
 
 
+# --------------------------------------------------------------------------- parallel: W TS-Inverse workers + 1 trainer
+
+def inversion_ready(recording: str | Path, out: str | Path, device: str) -> bool:
+    """True if TS-Inverse needs nothing more from the aux set: its outputs are finished, it uses no inversion model,
+    or the recording's inversion-model part exists with the current settings on `device`."""
+    s = ts_inverse.load_settings()
+    use_inv = bool(s["inversion_model"]["enabled"])
+    if not use_inv or ts_inverse.completed(recording, out, s, use_inv) is not None:
+        return True
+    fp = {**ts_inverse.fingerprint(s, use_inv), "device": device}
+    ip = ts_inverse.output_paths(recording, out)[2] / "inversion_model.pt"
+    return ts_inverse._load_part(ip, json.loads(json.dumps(fp, sort_keys=True))) is not None
+
+
+def prep_worker(recordings: list, out: str | Path, aux_cache: str | Path, device: str = "auto",
+                runner: Runner = run_subprocess) -> int:
+    """The trainer of the parallel layout, recording by recording in the order given: TS-Inverse's aux set and
+    inversion model (ts_inverse.prepare, which saves the inversion-model part its attack worker waits for), then the
+    learned inverter (its own process, on the same aux set); the aux set is dropped once both are done. Returns
+    the number of recordings with a failure."""
+    os.environ[baseline.CACHE_ENV] = str(aux_cache)
+    dname = aux_gradients.device_name(aux_gradients.attack_device(device))
+    s = ts_inverse.load_settings()
+    use_inv = bool(s["inversion_model"]["enabled"])
+    failures = 0
+    for i, p in enumerate(recordings, 1):
+        p = Path(p)
+        print(f"[{i}/{len(recordings)}] {p.name}", flush=True)
+        ok = True
+        if not inversion_ready(p, out, dname):
+            try:
+                t0 = time.time()
+                ts_inverse.prepare(p, out, s, use_inv, aux_cache, dname)
+                print(f"    inversion model {time.time() - t0:6.0f}s", flush=True)
+            except Exception as e:
+                print(f"    !!! inversion model FAILED: {type(e).__name__}: {e}", flush=True)
+                ok = False
+        if not attack_done(p, out, "inverter"):
+            ok = runner("inverter", p, out, aux_cache, dname) and attack_done(p, out, "inverter") and ok
+        if attack_done(p, out, "inverter") and inversion_ready(p, out, dname):
+            drop_aux(p, aux_cache)
+        failures += not ok
+    return failures
+
+
+def _stream(proc: subprocess.Popen, tag: str) -> threading.Thread:
+    def pump():
+        for line in proc.stdout:
+            print(f"  [{tag}] {line}", end="", flush=True)
+    th = threading.Thread(target=pump, daemon=True)
+    th.start()
+    return th
+
+
+def attack_parallel(recordings: list, out: str | Path, aux_cache: str | Path, device: str | None = "auto",
+                    workers: int = 2, cuda_graphs: bool = False, max_batch: int = 0, poll_s: float = 5.0) -> dict:
+    """Both attacks on every recording with `workers` TS-Inverse processes (batched, disjoint recordings:
+    assign_workers) and one trainer process (prep_worker), all on `device`. A TS-Inverse worker waits for each
+    recording's inversion model; once the trainer has exited it stops waiting (a recording whose inversion model
+    failed fails, the others go on). Same return value as attack_all, plus "workers": the recording names per worker."""
+    if workers < 1:
+        raise ValueError("workers must be >= 1")
+    dname = aux_gradients.device_name(aux_gradients.attack_device(device))
+    recordings = [Path(p) for p in recordings]
+    print(f"attack device: {dname}, {workers} TS-Inverse worker(s) + 1 trainer", flush=True)
+    todo = {a: [p for p in recordings if not attack_done(p, out, a)] for a, _ in ATTACKS}
+    skipped = [(p.name, a) for a, _ in ATTACKS for p in recordings if p not in todo[a]]
+    ran = [(p.name, a) for a, _ in ATTACKS for p in todo[a]]
+    groups = [g for g in assign_workers(todo["tsinverse"], workers, max_batch) if g]
+    # The trainer goes through the workers' recordings in the order they need them, then the inverter-only ones.
+    order, seen = [], set()
+    for i in range(max((len(g) for g in groups), default=0)):
+        for g in groups:
+            if i < len(g) and g[i] not in seen:
+                order.append(g[i])
+                seen.add(g[i])
+    order += [p for p in todo["inverter"] if p not in seen]
+    Path(aux_cache).mkdir(parents=True, exist_ok=True)
+    sentinel = Path(aux_cache) / f"_trainer_finished_{os.getpid()}_{time.time_ns()}"
+    env, cwd = child_env(aux_cache), os.getcwd()
+    procs, threads = [], []
+    if order:
+        cmd = [sys.executable, "-u", "-m", "attacks.pipeline", "--prep-worker", "--recordings", *map(str, order),
+               "--out", str(out), "--aux-cache", str(aux_cache), "--device", dname]
+        trainer = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, bufsize=1)
+        threads.append(_stream(trainer, "trainer"))
+    else:
+        trainer = None
+    for k, g in enumerate(groups):
+        cmd = [sys.executable, "-u", "-m", "attacks.ts_inverse", "--recording", *map(str, g), "--out", str(out),
+               "--aux-cache", str(aux_cache), "--device", dname, *ts_args(True, cuda_graphs, max_batch),
+               "--wait-inversion", "--wait-until", str(sentinel), "--poll", str(poll_s)]
+        pr = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, bufsize=1)
+        procs.append(pr)
+        threads.append(_stream(pr, f"worker {k}"))
+    if trainer is not None:
+        trainer.wait()
+    sentinel.touch()
+    for pr in procs:
+        pr.wait()
+    for th in threads:
+        th.join(timeout=5)
+    sentinel.unlink(missing_ok=True)
+    failed = {a: [p.name for p in todo[a] if not attack_done(p, out, a)] for a, _ in ATTACKS}
+    for p in recordings:
+        if all(attack_done(p, out, a) for a, _ in ATTACKS):
+            drop_aux(p, aux_cache)
+    print("failed: " + " | ".join(f"{a} {failed[a] or 'none'}" for a, _ in ATTACKS), flush=True)
+    return {"failed": failed, "ran": ran, "skipped": skipped, "device": dname,
+            "workers": [[p.name for p in g] for g in groups]}
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m attacks.pipeline", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--recordings-dir", required=True, help="attacks every L*_r*.pt in it")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--recordings-dir", help="attacks every L*_r*.pt in it")
+    src.add_argument("--recordings", nargs="+", help="these recording files")
     p.add_argument("--out", required=True, help="attack output directory (eval.score_all --attacks)")
     p.add_argument("--aux-cache", required=True, help="aux-set cache shared by the two attacks")
     p.add_argument("--device", default="auto", choices=list(aux_gradients.DEVICES),
                    help="auto (default): cuda if available, else cpu")
+    p.add_argument("--batched", action="store_true", help="TS-Inverse's batched path (attacks/ts_inverse_batch.py)")
+    p.add_argument("--workers", type=int, default=0,
+                   help="W > 0: W TS-Inverse worker processes (batched) + 1 trainer process; 0 (default): one "
+                        "recording at a time")
+    p.add_argument("--cuda-graphs", action="store_true", help="batched TS-Inverse steps replayed as CUDA graphs")
+    p.add_argument("--max-batch", type=int, default=0, help="at most this many inversions per batch (0: no limit)")
+    p.add_argument("--shard", type=int, default=0, help="this shard's recordings only (shard_recordings)")
+    p.add_argument("--num-shards", type=int, default=1)
+    p.add_argument("--prep-worker", action="store_true", help=argparse.SUPPRESS)   # the trainer of --workers
     a = p.parse_args(argv)
-    recs = sorted(Path(a.recordings_dir).glob("L*_r*.pt"))
-    print(f"{len(recs)} recordings in {a.recordings_dir}", flush=True)
-    res = attack_all(recs, a.out, a.aux_cache, device=a.device)
+    if a.prep_worker:
+        return 1 if prep_worker(a.recordings, a.out, a.aux_cache, a.device) else 0
+    recs = sorted(Path(a.recordings_dir).glob("L*_r*.pt")) if a.recordings_dir else [Path(r) for r in a.recordings]
+    mine = shard_recordings(recs, a.shard, a.num_shards)
+    aux = shard_aux_cache(a.aux_cache, a.shard, a.num_shards)
+    print(f"{len(recs)} recordings, shard {a.shard} of {a.num_shards}: {len(mine)}", flush=True)
+    res = attack_all(mine, a.out, aux, device=a.device, batched=a.batched or a.workers > 0,
+                     cuda_graphs=a.cuda_graphs, max_batch=a.max_batch, workers=a.workers)
     return 1 if any(res["failed"].values()) else 0
 
 

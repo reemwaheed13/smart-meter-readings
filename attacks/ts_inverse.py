@@ -55,6 +55,7 @@ import argparse
 import copy
 import json
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -275,7 +276,7 @@ def regulariser(xin: torch.Tensor, xtar: torch.Tensor, settings: dict, q: tuple 
 
 def invert(model: nn.Module, target: torch.Tensor, level: int, C: float | None, lr: float, houses: int,
            windows_per_house: int, settings: dict, seed: int, quantiles: tuple | None = None,
-           device: str | torch.device = "cpu") -> dict:
+           device: str | torch.device = "cpu", on_step=None) -> dict:
     """Optimise houses * windows_per_house fake windows against the observed view `target` [P].
 
     Their loop: init U(0, 1); Adam on (inputs, targets); total = L1 gradient distance + regularisers;
@@ -283,7 +284,11 @@ def invert(model: nn.Module, target: torch.Tensor, level: int, C: float | None, 
     every clamp_every-th step; ReduceLROnPlateau steps on the total. steps + 1 iterations, as in their
     range(0, num_attack_steps + 1). restarts > 1 keeps the restart with the lowest gradient loss.
     Runs on `device` (a copy of the model); the init is drawn on CPU, so it is the same on every device.
-    The returned recon is on CPU.
+    The returned recon is on CPU. This is the sequential path (one inversion at a time); the batched path,
+    attacks/ts_inverse_batch.py, runs the same loop for many inversions at once.
+
+    on_step (tests only): called after every step as on_step(restart, step, grad_loss, total, input_grad,
+    target_grad, inputs, targets), the gradients before the sign, the windows after the update and clamp.
     """
     model = copy.deepcopy(model).to(device)
     target = target.to(device)
@@ -307,6 +312,7 @@ def invert(model: nn.Module, target: torch.Tensor, level: int, C: float | None, 
             gl = grad_match_loss(model, w, target, level, C, lr)
             total = gl + regulariser(xin, xtar, settings, quantiles)
             gin, gtar = torch.autograd.grad(total, [xin, xtar])
+            gin_raw = gin
             if settings["sign_input_grads"]:
                 gin = gin.sign()
             opt.zero_grad()
@@ -316,6 +322,8 @@ def invert(model: nn.Module, target: torch.Tensor, level: int, C: float | None, 
                 with torch.no_grad():
                     xin.clamp_(0, 1)
                     xtar.clamp_(0, 1)
+            if on_step is not None:
+                on_step(restart, step, gl.detach(), total.detach(), gin_raw, gtar, xin.detach(), xtar.detach())
             sched.step(total.item())
             if step % log_every == 0 or step == steps:
                 trace.append([step, gl.item(), total.item()])
@@ -380,32 +388,48 @@ def completed(recording: str | Path, out: str | Path, settings: dict, use_invers
     return done if done.get("fingerprint") == fp else None
 
 
-def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inversion: bool = True,
-                     aux_cache: str | Path | None = None, device: str | None = "auto") -> dict:
-    """Attack one recording; write DIR/<stem>__tsinverse.pt ({"rebuilt"}) and DIR/<stem>__tsinverse.json
-    (diagnostics). Skips a recording whose outputs already exist with the same settings. The aux set
-    comes from aux_gradients.cached_aux_samples (shared with the learned inverter through aux_cache,
-    default DIR/_aux_cache). device: "auto" (cuda if available), "cpu" or "cuda". Returns the diagnostics."""
+def _load_inversion_model(rec: dict, settings: dict, state: dict, dev) -> InversionModel:
+    cfg = settings["inversion_model"]
+    inv = InversionModel(common.num_params(_model(rec)), cfg["hidden"], float(cfg["dropout"]), cfg["quantiles"])
+    inv.load_state_dict(state)
+    return inv.to(dev).eval()
+
+
+def prepare(path: str | Path, out: str | Path, settings: dict, use_inversion: bool = True,
+            aux_cache: str | Path | None = None, device: str | torch.device | None = "auto",
+            inversion: str = "train", poll_s: float = 5.0, timeout_s: float | None = None,
+            stop_file: str | Path | None = None) -> dict:
+    """Everything one recording's attack needs, shared by the sequential path (attack_recording) and the batched
+    one (attacks/ts_inverse_batch.py), so both write the same parts and outputs.
+
+    Returns a context dict. ctx["done"] is the finished diagnostics if the recording's outputs already exist with
+    these settings (nothing else is filled in). Otherwise: the inversion model is trained (or its part reused), the
+    quantile predictions of every inversion are made, and ctx["jobs"] lists the inversions (one per house at
+    levels 1-2, one at level 3) with ctx["parts"] holding the finished ones.
+
+    inversion: "train" trains the inversion model if its part is missing; "wait" waits (polling every poll_s, up to
+    timeout_s) for the part another process writes (attacks.pipeline --workers: one process trains the inversion
+    models while the others attack); once stop_file exists (that process has exited) it stops waiting and raises."""
     path = Path(path)
+    dev = aux_gradients.attack_device(device) if not isinstance(device, torch.device) else device
+    dname = aux_gradients.device_name(dev)
+    done = completed(path, out, settings, use_inversion)
+    ctx = {"path": path, "out": Path(out), "settings": settings, "use_inversion": use_inversion, "done": done}
+    if done is not None:
+        print(f"[{path.stem}] complete in {out}, skipping", flush=True)
+        return ctx
     aux_cache = Path(out) / "_aux_cache" if aux_cache is None else Path(aux_cache)
     rec = load_recording(path)
     ppath, dpath, d = output_paths(path, out)
     d.mkdir(parents=True, exist_ok=True)
     fp = fingerprint(settings, use_inversion)
-    dev = aux_gradients.attack_device(device)
-    dname = aux_gradients.device_name(dev)
     # Resume parts are tied to the device (unlike a finished output, see completed()).
     fp_json = json.dumps({**fp, "device": dname}, sort_keys=True)
-    done = completed(path, out, settings, use_inversion)
-    if done is not None:
-        print(f"[{path.stem}] complete in {out}, skipping", flush=True)
-        return done
 
     level, n, rnd, C, lr = rec["level"], rec["n"], rec["round"], rec["C"], rec["lr"]
     W = rec["true_windows"].shape[1]
     rs = common.run_seed(n, rec["nb"])
     model = _model(rec)
-    C_match = None if level == 1 else C
     seeds = {"run_seed": rs, "round": rnd}
 
     # Inversion model: one per recording (all houses share the recorded weights).
@@ -416,68 +440,109 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inve
         S = int(settings["aux_samples"])
         seeds["aux"] = aux_gradients.aux_seed(rs, rnd)
         seeds["inversion_model"] = attack_seed(rs, rnd, -1, 0, "inversion_model")
+        if part is None and inversion == "wait":
+            print(f"[{path.stem}] waiting for the inversion model ({ip})", flush=True)
+            t0 = time.monotonic()
+            while part is None:
+                if timeout_s is not None and time.monotonic() - t0 > timeout_s:
+                    raise TimeoutError(f"{ip} did not appear within {timeout_s:g}s")
+                stopped = stop_file is not None and Path(stop_file).exists()
+                if not stopped:
+                    time.sleep(poll_s)
+                part = _load_part(ip, json.loads(fp_json))
+                if part is None and stopped:
+                    raise RuntimeError(f"{ip} was not written: the inversion-model trainer has exited")
         if part is None:
             print(f"[{path.stem}] aux samples ({S}) and inversion model", flush=True)
+            t0 = time.perf_counter()
             grads, wins, _dates, aux_info = aux_gradients.cached_aux_samples(rec, path, S, aux_cache, dev)
             print(f"[{path.stem}] aux set {'loaded from' if aux_info['from_cache'] else 'saved to'} "
                   f"{aux_info['path']}", flush=True)
             inv, inv_log = train_inversion_model(grads, wins, settings, seeds["inversion_model"], dev)
+            del grads, wins
             state = {k: v.cpu() for k, v in inv.state_dict().items()}
-            _save({"fingerprint": fp_json, "state": state, "log": json.dumps(inv_log)}, ip)
+            _save({"fingerprint": fp_json, "state": state, "log": json.dumps(inv_log),
+                   "wall_s": time.perf_counter() - t0}, ip)
         else:
-            cfg = settings["inversion_model"]
-            inv = InversionModel(common.num_params(model), cfg["hidden"], float(cfg["dropout"]), cfg["quantiles"])
-            inv.load_state_dict(part["state"])
-            inv.to(dev).eval()
+            inv = _load_inversion_model(rec, settings, part["state"], dev)
             inv_log = json.loads(part["log"])
 
-    def _summary(house, part):
-        trace = json.loads(part["trace"])
-        return {"house": house, "grad_loss_start": trace[0][1] if trace else None,
-                "grad_loss_final": float(part["grad_loss"]), "steps": int(part["steps"]),
-                "restart": int(part["restart"]), "init_seed": int(part["init_seed"])}
-
+    jobs, parts = [], {}
     if level in (1, 2):
-        rebuilt, attacks = torch.empty(n, W, rec["true_windows"].shape[2]), []
         for h in range(n):
-            hp = d / f"house_{h}.pt"
-            part = _load_part(hp, json.loads(fp_json))
-            if part is None:
-                target = rec["server_view"][h]
-                q = predict_quantiles(inv, target) if inv is not None else None
-                init_seed = attack_seed(rs, rnd, h, 0, "init")
-                res = invert(model, target, level, C_match, lr, 1, W, settings, init_seed, q, dev)
-                part = {"fingerprint": fp_json, "recon": res["recon"][0], "grad_loss": res["grad_loss"],
-                        "trace": json.dumps(res["trace"]), "steps": res["steps"], "restart": res["restart"],
-                        "init_seed": init_seed}
-                _save(part, hp)
-                print(f"[{path.stem}] house {h + 1}/{n}: grad loss {res['grad_loss']:.4g}", flush=True)
-            rebuilt[h] = part["recon"]
-            attacks.append(_summary(h, part))
+            jobs.append({"key": h, "house": h, "part_path": d / f"house_{h}.pt", "target": rec["server_view"][h],
+                         "level": level, "C": None if level == 1 else C, "houses": 1,
+                         "init_seed": attack_seed(rs, rnd, h, 0, "init")})
     else:
-        mean_view, sum_view = level3_views(rec)
-        hp = d / "level3.pt"
-        part = _load_part(hp, json.loads(fp_json))
-        if part is None:
-            q = predict_quantiles(inv, mean_view) if inv is not None else None
-            init_seed = attack_seed(rs, rnd, -1, 0, "init")
-            res = invert(model, mean_view, 3, C, lr, n, W, settings, init_seed, q, dev)
-            part = {"fingerprint": fp_json, "recon": res["recon"].reshape(n * W, -1), "grad_loss": res["grad_loss"],
-                    "trace": json.dumps(res["trace"]), "steps": res["steps"], "restart": res["restart"],
-                    "init_seed": init_seed}
-            _save(part, hp)
-            print(f"[{path.stem}] level 3: grad loss {res['grad_loss']:.4g}", flush=True)
-        rebuilt = part["recon"]
-        attacks = [_summary(None, part)]
+        mean_view, _ = level3_views(rec)
+        jobs.append({"key": "level3", "house": None, "part_path": d / "level3.pt", "target": mean_view, "level": 3,
+                     "C": C, "houses": n, "init_seed": attack_seed(rs, rnd, -1, 0, "init")})
+    for j in jobs:
+        part = _load_part(j["part_path"], json.loads(fp_json))
+        if part is not None:
+            parts[j["key"]] = part
+        j["quantiles"] = predict_quantiles(inv, j["target"]) if inv is not None and part is None else None
+    del inv
+    ctx.update(rec=rec, model=model, level=level, n=n, W=W, lr=lr, fp=fp, fp_json=fp_json, dname=dname,
+               ppath=ppath, dpath=dpath, seeds=seeds, inv_log=inv_log, jobs=jobs, parts=parts, device=dev)
+    return ctx
+
+
+def pending(ctx: dict) -> list[dict]:
+    """The context's inversions that still have no part."""
+    return [] if ctx["done"] is not None else [j for j in ctx["jobs"] if j["key"] not in ctx["parts"]]
+
+
+def save_part(ctx: dict, job: dict, res: dict, wall_s: float, mode: str = "sequential", batch: int = 1) -> dict:
+    """Write one inversion's part (house_{h}.pt or level3.pt) from invert()'s (or the batched path's) result.
+    wall_s: wall seconds of the optimisation that produced it; with mode "batched", of the whole batch of `batch`
+    inversions run together."""
+    recon = res["recon"][0] if job["house"] is not None else res["recon"].reshape(ctx["n"] * ctx["W"], -1)
+    part = {"fingerprint": ctx["fp_json"], "recon": recon, "grad_loss": res["grad_loss"],
+            "trace": json.dumps(res["trace"]), "steps": res["steps"], "restart": res["restart"],
+            "init_seed": job["init_seed"], "wall_s": float(wall_s), "mode": mode, "batch": int(batch)}
+    _save(part, job["part_path"])
+    ctx["parts"][job["key"]] = part
+    name = f"house {job['house'] + 1}/{ctx['n']}" if job["house"] is not None else "level 3"
+    print(f"[{ctx['path'].stem}] {name}: grad loss {res['grad_loss']:.4g}", flush=True)
+    return part
+
+
+def _summary(house, part):
+    trace = json.loads(part["trace"])
+    return {"house": house, "grad_loss_start": trace[0][1] if trace else None,
+            "grad_loss_final": float(part["grad_loss"]), "steps": int(part["steps"]),
+            "restart": int(part["restart"]), "init_seed": int(part["init_seed"]),
+            "wall_s": part.get("wall_s"), "mode": part.get("mode"), "batch": part.get("batch")}
+
+
+def finish(ctx: dict) -> dict:
+    """Write the recording's outputs (.pt and .json diagnostics) from its parts; returns the diagnostics."""
+    if ctx["done"] is not None:
+        return ctx["done"]
+    missing = pending(ctx)
+    if missing:
+        raise RuntimeError(f"{ctx['path'].name}: {len(missing)} inversions have no part yet")
+    rec, level, n, W, path = ctx["rec"], ctx["level"], ctx["n"], ctx["W"], ctx["path"]
+    model, C, lr = ctx["model"], rec["C"], ctx["lr"]
+    if level in (1, 2):
+        rebuilt = torch.empty(n, W, rec["true_windows"].shape[2])
+        for h in range(n):
+            rebuilt[h] = ctx["parts"][h]["recon"]
+        attacks = [_summary(h, ctx["parts"][h]) for h in range(n)]
+    else:
+        rebuilt = ctx["parts"]["level3"]["recon"]
+        attacks = [_summary(None, ctx["parts"]["level3"])]
 
     diagnostics = {
         "recording": path.name, "attack": ATTACK, "level": level, "eps": rec["eps"], "n": n, "nb": rec["nb"],
-        "round": rnd, "rebuilt_shape": list(rebuilt.shape), "seeds": seeds, "device": dname,
-        "fingerprint": json.loads(json.dumps(fp, sort_keys=True)),
-        "inversion_model": inv_log,
+        "round": rec["round"], "rebuilt_shape": list(rebuilt.shape), "seeds": ctx["seeds"], "device": ctx["dname"],
+        "fingerprint": json.loads(json.dumps(ctx["fp"], sort_keys=True)),
+        "inversion_model": ctx["inv_log"],
         "inversions": attacks,
     }
     if level == 3:
+        _, sum_view = level3_views(rec)
         fake_sum = fake_view(model, rebuilt.view(n, W, -1), 3, C, lr).detach() * n
         true_sum = fake_view(model, rec["true_windows"], 3, C, lr).detach() * n
         diagnostics["server_view_times_n_check"] = {   # L1 distances to server_view * n
@@ -486,6 +551,7 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inve
             "rebuilt_l1": float((fake_sum - sum_view).abs().sum()),
             "true_windows_l1": float((true_sum - sum_view).abs().sum()),   # noise + quantisation only
         }
+    ppath, dpath = ctx["ppath"], ctx["dpath"]
     _save({"rebuilt": rebuilt.contiguous()}, ppath)
     tmp = dpath.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(diagnostics, indent=1))
@@ -494,6 +560,21 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inve
     print(f"[{path.stem}] wrote {ppath.name} {tuple(rebuilt.shape)}, max final grad loss {worst:.4g}", flush=True)
     return diagnostics
 
+
+def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inversion: bool = True,
+                     aux_cache: str | Path | None = None, device: str | None = "auto") -> dict:
+    """Attack one recording, one inversion at a time (the sequential path); write DIR/<stem>__tsinverse.pt
+    ({"rebuilt"}) and DIR/<stem>__tsinverse.json (diagnostics). Skips a recording whose outputs already exist
+    with the same settings. The aux set comes from aux_gradients.cached_aux_samples (shared with the learned
+    inverter through aux_cache, default DIR/_aux_cache). device: "auto" (cuda if available), "cpu" or "cuda".
+    Returns the diagnostics. The batched path is attacks.ts_inverse_batch.attack_recordings."""
+    ctx = prepare(path, out, settings, use_inversion, aux_cache, device)
+    for job in pending(ctx):
+        t0 = time.perf_counter()
+        res = invert(ctx["model"], job["target"], job["level"], job["C"], ctx["lr"], job["houses"], ctx["W"],
+                     settings, job["init_seed"], job["quantiles"], ctx["device"])
+        save_part(ctx, job, res, time.perf_counter() - t0)
+    return finish(ctx)
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m attacks.ts_inverse", description=__doc__,
@@ -505,6 +586,17 @@ def main(argv=None) -> int:
                    help="aux-set cache directory, shared with attacks.learned_inverter (default OUT/_aux_cache)")
     p.add_argument("--device", default="auto", choices=list(aux_gradients.DEVICES),
                    help="auto (default): cuda if available, else cpu")
+    p.add_argument("--batched", action="store_true",
+                   help="batched path (attacks/ts_inverse_batch.py): a recording's houses at once at levels 1-2, "
+                        "level-3 recordings with the same n together; the same parts and outputs")
+    p.add_argument("--cuda-graphs", action="store_true", help="with --batched on cuda: replay each step as a CUDA graph")
+    p.add_argument("--max-batch", type=int, default=0, help="with --batched: at most this many inversions per batch "
+                                                             "(0, default: no limit)")
+    p.add_argument("--wait-inversion", action="store_true",
+                   help="wait for each recording's inversion-model part instead of training it (attacks.pipeline "
+                        "--workers: another process trains them)")
+    p.add_argument("--wait-until", default=None, help=argparse.SUPPRESS)   # with --wait-inversion: stop file
+    p.add_argument("--poll", type=float, default=5.0, help=argparse.SUPPRESS)  # with --wait-inversion: seconds
     p.add_argument("--no-inversion-model", action="store_true",
                    help="TESTS ONLY: skip the inversion model and its bounds term (not a grid option)")
     p.add_argument("--steps", type=int, default=None, help=argparse.SUPPRESS)          # tests only
@@ -520,6 +612,15 @@ def main(argv=None) -> int:
         over["inversion_model"] = {"epochs": a.epochs}
     settings = load_settings(over)
     use_inv = bool(settings["inversion_model"]["enabled"]) and not a.no_inversion_model
+    if a.batched:
+        from attacks import ts_inverse_batch
+        res = ts_inverse_batch.attack_recordings(a.recording, a.out, settings, use_inv, a.aux_cache, a.device,
+                                                 inversion="wait" if a.wait_inversion else "train",
+                                                 cuda_graph=a.cuda_graphs, max_batch=a.max_batch, poll_s=a.poll,
+                                                 stop_file=a.wait_until)
+        return 1 if any(r is None for r in res) else 0
+    if a.cuda_graphs or a.max_batch or a.wait_inversion:
+        p.error("--cuda-graphs, --max-batch and --wait-inversion need --batched")
     for r in a.recording:
         attack_recording(r, a.out, settings, use_inv, a.aux_cache, a.device)
     return 0

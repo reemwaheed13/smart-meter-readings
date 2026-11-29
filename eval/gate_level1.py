@@ -5,12 +5,20 @@ notebooks/gate_level1_train.ipynb (CPU runtime: calibration, train) and notebook
     python -m eval.gate_level1 calibration --root ROOT   the frozen lr, T[n], C (exit 2 if not frozen yet)
     python -m eval.gate_level1 train       --root ROOT   the 9 level-1 runs (n x k), 27 recordings
     python -m eval.gate_level1 attack      --root ROOT   TS-Inverse + learned inverter on the 27 recordings
+                               [--shard i --num-shards N] [--workers W] [--sequential] [--cuda-graphs]
+    python -m eval.gate_level1 status      --root ROOT   exit 0 if all 54 attack outputs exist, else 3 (lists them)
     python -m eval.gate_level1 score       --root ROOT   eval.score_all --blind same_date
     python -m eval.gate_level1 check       --root ROOT   PASS/FAIL per part and overall -> gate_level1.json
 
 Every step skips work whose output already exists under ROOT (a Colab disconnect = run all cells again):
 train: train.run.run_resumable skips complete runs; attack: attacks.pipeline skips finished attacks; score: skipped
 if per_window.csv covers all 54 outputs and is newer than every one of them.
+
+Attack speed: the attack step is batched by default (attacks/ts_inverse_batch.py, the same attack); --workers W runs W
+TS-Inverse workers plus one trainer process on the GPU (attacks.pipeline.attack_parallel); --shard i --num-shards N
+attacks only shard i's recordings, so N Colab accounts sharing ROOT through a Drive shortcut split the 27 (each writes
+only its own recordings' files and its own aux cache, ROOT/attacks/aux_cache/shard{i}of{N}). score and check need all
+54 outputs (status says how many are missing).
 
 Layout under ROOT (MyDrive/smart-meter-fl in Colab), the same places notebooks/attack_ts_inverse.ipynb uses, so
 the full grid reuses the level-1 work:
@@ -100,15 +108,28 @@ def train_level1(root: str | Path, config_path: str | Path = "config.yaml", run=
         run(s)
 
 
-def attack_level1(root: str | Path, config_path: str | Path = "config.yaml", runner=None) -> dict:
-    """Both attacks on the 27 recordings through attacks.pipeline (finished attacks are skipped)."""
+def attack_level1(root: str | Path, config_path: str | Path = "config.yaml", runner=None, shard: int = 0,
+                  num_shards: int = 1, workers: int = 0, batched: bool = True, cuda_graphs: bool = False) -> dict:
+    """Both attacks on this shard's level-1 recordings (all 27 with one shard) through attacks.pipeline (finished
+    attacks are skipped). batched: TS-Inverse's batched path; workers > 0: attacks.pipeline.attack_parallel."""
     from attacks import pipeline
     L, recs = layout(root), level1_recordings(root, config_path)
     missing = [p.name for p in recs if not p.exists()]
     if missing:
         raise FileNotFoundError(f"{len(missing)} level-1 recordings missing (run the train step): {missing}")
-    return pipeline.attack_all(recs, L["attack_outputs"], L["aux_cache"],
-                               **({} if runner is None else {"runner": runner}))
+    mine = pipeline.shard_recordings(recs, shard, num_shards)
+    print(f"shard {shard} of {num_shards}: {len(mine)} of the {len(recs)} recordings", flush=True)
+    aux = pipeline.shard_aux_cache(L["aux_cache"], shard, num_shards)
+    if runner is not None:
+        return pipeline.attack_all(mine, L["attack_outputs"], aux, runner=runner)
+    return pipeline.attack_all(mine, L["attack_outputs"], aux, batched=batched, cuda_graphs=cuda_graphs,
+                               workers=workers)
+
+
+def missing_outputs(root: str | Path, config_path: str | Path = "config.yaml") -> list[Path]:
+    """The attack outputs of the 27 recordings that do not exist yet (from any shard)."""
+    L = layout(root)
+    return [p for p in attack_outputs(level1_recordings(root, config_path), L["attack_outputs"]) if not p.exists()]
 
 
 def attack_outputs(recordings: list, attack_out: str | Path) -> list[Path]:
@@ -144,7 +165,7 @@ def score_level1(root: str | Path, config_path: str | Path = "config.yaml") -> b
         print(f"scores in {L['results']} are complete, skipping", flush=True)
         return False
     score_all.main(["--recordings", str(L["recordings"]), "--attacks", str(L["attack_outputs"]),
-                    "--out", str(L["results"]), "--blind", "same_date"])
+                    "--out", str(L["results"]), "--blind", "same_date", "--only", *[p.stem for p in recs]])
     return True
 
 
@@ -227,8 +248,13 @@ def gate_check(root: str | Path, config_path: str | Path = "config.yaml") -> dic
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m eval.gate_level1", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("step", choices=["calibration", "train", "attack", "score", "check"])
+    p.add_argument("step", choices=["calibration", "train", "attack", "status", "score", "check"])
     p.add_argument("--root", required=True, help="MyDrive/smart-meter-fl in Colab")
+    p.add_argument("--shard", type=int, default=0, help="attack: this shard's recordings only")
+    p.add_argument("--num-shards", type=int, default=1)
+    p.add_argument("--workers", type=int, default=0, help="attack: W TS-Inverse workers + 1 trainer (0: one at a time)")
+    p.add_argument("--sequential", action="store_true", help="attack: TS-Inverse's sequential path (not batched)")
+    p.add_argument("--cuda-graphs", action="store_true", help="attack: batched steps replayed as CUDA graphs")
     p.add_argument("--config", default="config.yaml", help=argparse.SUPPRESS)
     p.add_argument("--allow-fake", action="store_true", help=argparse.SUPPRESS)        # tests only
     a = p.parse_args(argv)
@@ -248,9 +274,18 @@ def main(argv=None) -> int:
     if a.step == "train":
         train_level1(a.root, a.config)
     elif a.step == "attack":
-        res = attack_level1(a.root, a.config)
+        if a.sequential and (a.workers or a.cuda_graphs):
+            p.error("--sequential cannot be combined with --workers or --cuda-graphs")
+        res = attack_level1(a.root, a.config, shard=a.shard, num_shards=a.num_shards, workers=a.workers,
+                            batched=not a.sequential, cuda_graphs=a.cuda_graphs)
         if any(res["failed"].values()):
             return 1
+    elif a.step == "status":
+        miss = missing_outputs(a.root, a.config)
+        total = 2 * len(level1_recordings(a.root, a.config))
+        print(f"{total - len(miss)} of {total} attack outputs present" + (
+            "" if not miss else f"; missing: {', '.join(p.name for p in miss)}"))
+        return 3 if miss else 0
     elif a.step == "score":
         score_level1(a.root, a.config)
     else:

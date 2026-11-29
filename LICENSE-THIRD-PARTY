@@ -20,6 +20,8 @@ with this attribution:
                                    pinball-loss training
   attacks/reproduce_ts_inverse.py  their London FCN experiment protocol (seeds, attacked model state,
                                    the Table II attack configuration), run with the port above
+  attacks/ts_inverse_batch.py      the same attack loop and regularisers, run for many inversions at
+                                   once (README.md, "Attack speed")
 
 The changes made to their code are listed in README.md, "TS-Inverse: what is ported and what changed".
 
