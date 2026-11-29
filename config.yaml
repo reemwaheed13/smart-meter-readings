@@ -39,18 +39,18 @@ experiment:
 
 # Left null until the calibration run fills them in. Do not hand-edit them before then.
 calibration:
-  lr: null
+  lr: 0.3
   T:                             # number of rounds, per neighbourhood size n
-    5: null
-    10: null
-    20: null
-  C: null                        # L2 clipping norm for levels 2 and 3
+    5: 21
+    10: 25
+    20: 29
+  C: 0.04143312152               # L2 clipping norm for levels 2 and 3
   # SecAgg+ clipping range. It must cover the NOISE at the smallest n (5) and eps = 1, not just the
   # update size: each house's noise share has std sigma/sqrt(n) (about 2.17 at C = 1, n = 5, eps = 1).
   # The pre-run check (train.settings.check_clipping_range) enforces this: a level-3 run refuses to
   # start if n*T*P*2*Phi(-clipping_range/(sigma/sqrt(n))) > 0.01. Doubling clipping_range doubles
   # the quantisation step (2*clipping_range/2**22).
-  clipping_range: null
+  clipping_range: 0.57
 
 # How train/calibrate.py picks the calibration values above (README, "Calibration"). Every choice
 # uses val MSE on the val split, never test. train/freeze_calibration.py then writes the chosen values
@@ -81,8 +81,8 @@ dp:
   # Per-round Gaussian noise std for each eps. Left null until C is known, then computed with
   # common.sigma_for(eps, C, delta). eps = null (level 3, no noise) always means sigma = 0.
   sigma:
-    1: null
-    8: null
+    1: 0.2007354051862646
+    8: 0.025091925648283074
 
 secaggplus:
   # num_shares = 5, not 4: flwr 1.45.0 bumps even share counts to odd, and 4 crashes the clients.
