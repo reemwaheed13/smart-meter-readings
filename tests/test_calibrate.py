@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import shutil
 from pathlib import Path
 
@@ -139,13 +140,31 @@ def test_refuse_if_calibrated():
 
 # --------------------------------------------------------------------------- end to end (stubbed runs)
 
+def _null_calibration_text(text: str) -> str:
+    """config.yaml text with the frozen calibration values (calibration.* and dp.sigma) set back to null,
+    comments kept: what the file looked like before train.freeze_calibration ran."""
+    out, section = [], None
+    for line in text.splitlines(keepends=True):
+        if line and not line[0].isspace() and not line.startswith("#"):
+            section = line.split(":")[0]
+        body, sep, comment = line.partition("#")
+        m = re.match(r"^(\s+)(lr|C|clipping_range|\d+):\s*\S+(\s*)$", body.rstrip("\n"))
+        frozen = (section == "calibration" and m) or (section == "dp" and m and m.group(2).isdigit())
+        if frozen:
+            pad = " " * max(1, len(body.rstrip("\n")) - len(f"{m.group(1)}{m.group(2)}: null"))
+            line = f"{m.group(1)}{m.group(2)}: null" + (pad + sep + comment if sep else "\n")
+        out.append(line)
+    return "".join(out)
+
+
 def _null_config(tmp_path: Path, max_rounds=60, lr_rounds=20) -> Path:
     """A copy of the real config.yaml (comments kept) with calibration nulled and short run lengths."""
     p = tmp_path / "config.yaml"
     shutil.copy(REPO / "config.yaml", p)
-    cfg = yaml.safe_load(p.read_text())
-    assert cfg["calibration"]["lr"] is None, "the repo config.yaml is already frozen: update this test"
-    text = (p.read_text().replace("rounds: 200", f"rounds: {lr_rounds}")
+    text = _null_calibration_text(p.read_text())
+    cfg = yaml.safe_load(text)
+    assert cfg["calibration"]["lr"] is None and cfg["dp"]["sigma"] == {1: None, 8: None}
+    text = (text.replace("rounds: 200", f"rounds: {lr_rounds}")
             .replace("max_rounds: 1000", f"max_rounds: {max_rounds}").replace("window: 50", "window: 5"))
     p.write_text(text)
     return p

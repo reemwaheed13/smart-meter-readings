@@ -331,7 +331,7 @@ def test_check_refuses_small_clipping_range(null_config):
     check_clipping_range(resolve(1, "none", 5, K, lr=LR, T=10, config_path=null_config))
 
 
-def test_refused_run_starts_nothing_and_deletes_nothing(null_config, tmp_path, capsys):
+def test_refused_run_starts_nothing_and_deletes_nothing(null_config, tmp_path, capsys, monkeypatch):
     s = resolve(3, 1, 5, K, lr=LR, T=10, C=1.0, clipping_range=8.0, out_dir=tmp_path, config_path=null_config)
     s.logs_dir.mkdir(parents=True)
     partial = s.logs_dir / f"{s.run_name}.csv"
@@ -341,6 +341,7 @@ def test_refused_run_starts_nothing_and_deletes_nothing(null_config, tmp_path, c
     with pytest.raises(ClippingRangeTooSmall):
         run(s)
     assert partial.exists() and not s.recordings_dir.exists()
+    monkeypatch.chdir(null_config.parent)                  # the CLI reads ./config.yaml: the nulled copy
     rc = train_run.main(["--level", "3", "--eps", "1", "--n", "5", "--k", str(K), "--out", str(tmp_path),
                          "--lr", str(LR), "--T", "10", "--C", "1.0", "--clipping-range", "8.0"])
     assert rc == 2 and "smallest clipping_range" in capsys.readouterr().err
