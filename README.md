@@ -107,7 +107,9 @@ eval/              blind guess, scoring, result tables and figures (see "Evaluat
 recordings/        attack recordings (gitignored; they go to the shared Drive, never git)
 logs/              per-round CSV logs and test error (gitignored)
 tests/             pytest tests
-notebooks/         colab_run.ipynb (the Stage 4 check), calibrate.ipynb (calibration), attack_ts_inverse.ipynb (both attacks); outputs on Google Drive
+notebooks/         CPU runtime (training): colab_run.ipynb (the Stage 4 check), calibrate.ipynb (calibration),
+                   gate_level1_train.ipynb; GPU runtime (attacks): attack_ts_inverse.ipynb (both attacks),
+                   gate_level1_attack.ipynb; outputs on Google Drive (see "Devices")
 ```
 
 ## Install and test
@@ -329,9 +331,10 @@ configured TS-Inverse, 1 window) and `ours_level1_b4` (**our setting**: level 1,
 halves apart, as in Table II. It is not the grid's score. Its matching (`eval.metrics.match_windows`) and blind guess
 (`eval.baseline.blind_guess`, `same_date`) come from `eval/`, and MAE/RMSE are in kWh.
 
-**Level-1 gate** (must PASS before the full grid). `notebooks/gate_level1.ipynb` runs `python -m eval.gate_level1
-<step> --root MyDrive/smart-meter-fl`, one step per cell: `calibration` (stops if config.yaml is not frozen), `train`
-(the 9 level-1 runs n × k, 27 recordings), `attack` (both attacks through `attacks.pipeline`, the same code as
+**Level-1 gate** (must PASS before the full grid). Two notebooks run `python -m eval.gate_level1
+<step> --root MyDrive/smart-meter-fl`, one step per cell: `notebooks/gate_level1_train.ipynb` (CPU runtime) runs
+`calibration` (stops if config.yaml is not frozen) and `train` (the 9 level-1 runs n × k, 27 recordings);
+`notebooks/gate_level1_attack.ipynb` (GPU runtime) runs `calibration`, `attack` (both attacks through `attacks.pipeline`, the same code as
 `attack_ts_inverse.ipynb` cell f), `score` (`eval.score_all --blind same_date`) and `check`. Every step skips work
 already on the Drive. **(a)** PASS if the `table2_config` row's mean input and target sMAPE are each at most
 `gate.repro_factor` (10) × Table II. **(b)** PASS if the mean paired difference sMAPE(blind) − sMAPE(inverter) over
@@ -371,6 +374,32 @@ Changes from their code:
    house chosen by `--house` (default: the first house of neighbourhood n = 5, k = 0), and the window drawn by a
    generator seeded with the seed. They used the first of 30 consumers in the Monash London file, min-max per series
    and split, and a shuffled loader draw.
+
+## Devices
+
+**Training is always on CPU; only the attacks use a GPU.** `train.run.run` wraps the Flower simulation in
+`train.env.cpu_only()` (`CUDA_VISIBLE_DEVICES=""`, which the Ray client actors inherit, and torch's default device
+cpu; restored afterwards), and the client actors ask for `num_gpus 0`. So `round_time_s` is a CPU cost on any runtime.
+
+The attacks (`attacks.ts_inverse`, `attacks.learned_inverter`, `attacks.reproduce_ts_inverse`, `attacks.pipeline`)
+take `--device auto|cpu|cuda`. The default, `auto`, uses cuda if available and cpu otherwise
+(`attacks.aux_gradients.attack_device`). Every output `.json` records `device` (`reproduction.json`: `devices` per
+row and seed). Every random draw (fake-window init, aux houses, dates and noise, the shuffle order) comes from a seeded
+CPU generator, and the networks are initialised on CPU before they move. So a seed gives the same draws on every
+device; only the floating-point arithmetic differs. Reuse across devices:
+
+* the aux set: the device is in its cache key, so a set made on one device is never loaded on another (it is
+  rebuilt from the same seed);
+* TS-Inverse's resume parts (`_work/`): tied to the device, so one output's houses and inversion model all come from
+  one device;
+* finished outputs and reproduction seeds (`parts/`): reused on any device. A CPU-runtime `table2_config` seed is not
+  redone on the GPU runtime.
+
+The time is in the inversion model, not the gradient matching. TS-Inverse's inversion model is a
+P = 10,416 → 768 → 512 residual MLP with two branches (35.5M weights), trained for 76 passes over 3,686 aux samples
+in batches of 32. On a single CPU core that takes most of an attack, while the 5,001 gradient-matching steps on the
+tiny forecasting model take seconds. That is why `table2_config` (no inversion model) is fast and `ts_inverse_b1` is
+slow. It is trained once per recording (not per house) and once per reproduction seed.
 
 ## Aux set (shared by both attacks)
 

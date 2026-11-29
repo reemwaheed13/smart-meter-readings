@@ -8,19 +8,29 @@ starting a process (ts_inverse.completed / learned_inverter.completed). The reco
 once BOTH attacks on it are finished, so the Drive holds about one set at a time; after a failure it stays, and a
 re-run reuses it and runs only the attack that is missing.
 
+Device: --device auto (default) = cuda if available, else cpu (aux_gradients.attack_device); both attacks get the
+same one, and each records it in its .json. A finished output is skipped on any device; the aux set is keyed by the
+device, so a set made on CPU is not reused by a GPU attack (it is rebuilt from the same seed).
+
+The learned inverter's same-date priors need the attacker pool's daily means (eval.baseline). The subprocesses
+share them through a file in AUX_CACHE (SMART_METER_BASELINE_CACHE), so they are computed once per run, not once per
+recording; drop_aux leaves that file alone.
+
 Used by notebooks/attack_ts_inverse.ipynb (every recording in the grid's recordings/) and by the level-1 gate
 (eval.gate_level1, its 27 recordings).
 """
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Callable
 
-from attacks import learned_inverter, ts_inverse
+from attacks import aux_gradients, learned_inverter, ts_inverse
+from eval import baseline
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -53,12 +63,14 @@ def drop_aux(recording: str | Path, aux_cache: str | Path) -> list[Path]:
     return gone
 
 
-def run_subprocess(attack: str, recording: str | Path, out: str | Path, aux_cache: str | Path) -> bool:
+def run_subprocess(attack: str, recording: str | Path, out: str | Path, aux_cache: str | Path,
+                   device: str = "auto") -> bool:
     """One attack on one recording in its own process; prints its last progress line, or its tail on failure."""
     module = dict(ATTACKS)[attack]
     t0 = time.time()
     r = subprocess.run([sys.executable, "-m", module, "--recording", str(recording), "--out", str(out),
-                        "--aux-cache", str(aux_cache)], cwd=_REPO_ROOT, capture_output=True, text=True)
+                        "--aux-cache", str(aux_cache), "--device", device], cwd=_REPO_ROOT, capture_output=True,
+                       text=True, env={**os.environ, baseline.CACHE_ENV: str(aux_cache)})
     last = [line for line in r.stdout.splitlines() if line.startswith("[")][-1:]
     print(f"    {attack:10s} {time.time() - t0:6.0f}s " + (last[0] if last else ""), flush=True)
     if r.returncode:
@@ -66,12 +78,16 @@ def run_subprocess(attack: str, recording: str | Path, out: str | Path, aux_cach
     return r.returncode == 0
 
 
-Runner = Callable[[str, "str | Path", "str | Path", "str | Path"], bool]
+Runner = Callable[..., bool]   # (attack, recording, out, aux_cache, device) -> success
 
 
-def attack_all(recordings: list, out: str | Path, aux_cache: str | Path, runner: Runner = run_subprocess) -> dict:
-    """Both attacks on every recording (skipping finished ones); drops each recording's aux set once both are
-    finished. Returns {"failed": {attack: [recording names]}, "ran": [(name, attack)], "skipped": [...]}."""
+def attack_all(recordings: list, out: str | Path, aux_cache: str | Path, runner: Runner = run_subprocess,
+               device: str | None = "auto") -> dict:
+    """Both attacks on every recording (skipping finished ones) on `device` (auto: cuda if available); drops
+    each recording's aux set once both are finished.
+    Returns {"failed": {attack: [recording names]}, "ran": [(name, attack)], "skipped": [...], "device": str}."""
+    dname = aux_gradients.device_name(aux_gradients.attack_device(device))
+    print(f"attack device: {dname}", flush=True)
     failed = {a: [] for a, _ in ATTACKS}
     ran, skipped = [], []
     for i, p in enumerate(recordings, 1):
@@ -85,13 +101,13 @@ def attack_all(recordings: list, out: str | Path, aux_cache: str | Path, runner:
                 ok[attack] = True
                 continue
             ran.append((p.name, attack))
-            ok[attack] = runner(attack, p, out, aux_cache) and attack_done(p, out, attack)
+            ok[attack] = runner(attack, p, out, aux_cache, dname) and attack_done(p, out, attack)
             if not ok[attack]:
                 failed[attack].append(p.name)
         if all(ok.values()):
             drop_aux(p, aux_cache)
     print("failed: " + " | ".join(f"{a} {failed[a] or 'none'}" for a, _ in ATTACKS), flush=True)
-    return {"failed": failed, "ran": ran, "skipped": skipped}
+    return {"failed": failed, "ran": ran, "skipped": skipped, "device": dname}
 
 
 def main(argv=None) -> int:
@@ -100,10 +116,12 @@ def main(argv=None) -> int:
     p.add_argument("--recordings-dir", required=True, help="attacks every L*_r*.pt in it")
     p.add_argument("--out", required=True, help="attack output directory (eval.score_all --attacks)")
     p.add_argument("--aux-cache", required=True, help="aux-set cache shared by the two attacks")
+    p.add_argument("--device", default="auto", choices=list(aux_gradients.DEVICES),
+                   help="auto (default): cuda if available, else cpu")
     a = p.parse_args(argv)
     recs = sorted(Path(a.recordings_dir).glob("L*_r*.pt"))
     print(f"{len(recs)} recordings in {a.recordings_dir}", flush=True)
-    res = attack_all(recs, a.out, a.aux_cache)
+    res = attack_all(recs, a.out, a.aux_cache, device=a.device)
     return 1 if any(res["failed"].values()) else 0
 
 

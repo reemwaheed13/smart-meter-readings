@@ -1,10 +1,31 @@
 """Machine and library versions, stored in every log and recording (README, "Recording format": env)."""
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
 import sys
 from functools import lru_cache
+
+
+@contextlib.contextmanager
+def cpu_only():
+    """Training always runs on CPU, whatever the runtime (round_time_s is a CPU cost). Inside this block
+    CUDA_VISIBLE_DEVICES is "" (inherited by the Ray client actors, which also get num_gpus 0) and torch's
+    default device is cpu; both are restored afterwards, so attacks run later in the same process (or its
+    subprocesses) can still use a GPU. Only the attacks pick a device (attacks.aux_gradients.attack_device)."""
+    import torch
+    old_env, old_dev = os.environ.get("CUDA_VISIBLE_DEVICES"), torch.get_default_device()
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    torch.set_default_device("cpu")
+    try:
+        yield
+    finally:
+        torch.set_default_device(old_dev)
+        if old_env is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = old_env
 
 
 def _cpu_model() -> str:

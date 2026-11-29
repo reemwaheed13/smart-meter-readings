@@ -225,7 +225,7 @@ def test_cli_level1_writes_outputs_and_resumes(tmp_path, capsys):
     assert diag["rebuilt_shape"] == [2, W, 96] and diag["seeds"]["run_seed"] == common.run_seed(2, 0)
     assert all(x["steps"] == 10 and x["grad_loss_final"] >= 0 for x in diag["inversions"])
     assert set(diag) == {"recording", "attack", "level", "eps", "n", "nb", "round", "rebuilt_shape", "seeds",
-                         "fingerprint", "inversion_model", "inversions"}           # diagnostics only, no scores
+                         "device", "fingerprint", "inversion_model", "inversions"}           # diagnostics only, no scores
     capsys.readouterr()
     assert ts_inverse.main(args) == 0
     assert "skipping" in capsys.readouterr().out

@@ -37,6 +37,11 @@ seeded from the recording's run_seed (common.run_seed(n, nb)) and round, so reru
 output. Resumable: a recording whose outputs exist with the same settings is skipped, and
 finished houses / the trained inversion model are reused after an interruption.
 
+Device: --device auto (default) runs the attack on cuda if available, else cpu (aux_gradients.attack_device);
+the .json records it. Random draws come from CPU generators (the same on every device); the inversion model
+is initialised on CPU and then moved. A finished output is reused on any device; the resume parts in _work/
+are tied to the device, so one output's houses and inversion model all come from one device.
+
 Outputs, per recording, in DIR (README, "Attack output format"):
     DIR/<recording stem>__tsinverse.pt     {"rebuilt": tensor}, scaled 0-1: [n, 4, 96] at levels 1-2,
                                            [4n, 96] at level 3 (any order). Scored by eval.score_all.
@@ -103,7 +108,7 @@ def trend_l1(seq: torch.Tensor) -> torch.Tensor:
     """Their trend_consistency_regularization, 'l1_mean': mean |S - trend(S)|, the least-squares line
     per sequence. As in their get_sequence_trend, the trend is computed without gradient."""
     with torch.no_grad():
-        t = torch.arange(seq.shape[1], dtype=seq.dtype).view(1, -1)
+        t = torch.arange(seq.shape[1], dtype=seq.dtype, device=seq.device).view(1, -1)
         tc = t - t.mean()
         mean = seq.mean(dim=1, keepdim=True)
         beta = (tc * (seq - mean)).sum(dim=1, keepdim=True) / (tc ** 2).sum()
@@ -175,23 +180,26 @@ class InversionModel(nn.Module):
 def pinball(pred: torch.Tensor, windows: torch.Tensor, quantiles: list[float]) -> torch.Tensor:
     """Their pinball_loss over a batch: pred [S, 96, Q] (one prediction per sample, shared by its
     windows), windows [S, B, 96]. Mean over all of max((tau-1)e, tau*e), e = window - pred."""
-    tau = torch.tensor(quantiles, dtype=pred.dtype)
+    tau = torch.tensor(quantiles, dtype=pred.dtype, device=pred.device)
     e = windows.unsqueeze(-1) - pred.unsqueeze(1)
     return torch.maximum((tau - 1) * e, tau * e).mean()
 
 
-def train_inversion_model(grads: torch.Tensor, windows: torch.Tensor, settings: dict, seed: int) -> tuple[InversionModel, dict]:
+def train_inversion_model(grads: torch.Tensor, windows: torch.Tensor, settings: dict, seed: int,
+                          device: str | torch.device = "cpu") -> tuple[InversionModel, dict]:
     """Train the inversion model on aux samples (grads [S, P], windows [S, B, 96]): AdamW, pinball loss
     on inputs and targets together, ReduceLROnPlateau on the held-out loss, epochs + 1 passes as in
-    their loop. Returns the model (eval mode) and a short training log."""
+    their loop. The model is initialised on CPU (the same weights on every device) and trained on
+    `device`. Returns the model (eval mode, on `device`) and a short training log."""
     cfg = settings["inversion_model"]
     S = grads.shape[0]
     n_val = max(1, int(round(S * float(cfg["val_fraction"])))) if S > 2 else 0
     tr, va = slice(0, S - n_val), slice(S - n_val, S)
     epochs, bs = int(cfg["epochs"]), int(cfg["batch_size"])
-    with torch.random.fork_rng(devices=[]):          # init and dropout draw from torch's global RNG
+    with torch.random.fork_rng(devices=aux_gradients.rng_devices(device)):   # init and dropout: global RNG
         torch.manual_seed(seed)
-        model = InversionModel(grads.shape[1], cfg["hidden"], float(cfg["dropout"]), cfg["quantiles"])
+        model = InversionModel(grads.shape[1], cfg["hidden"], float(cfg["dropout"]), cfg["quantiles"]).to(device)
+        grads, windows = grads.to(device), windows.to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=float(cfg["lr"]))
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
             opt, mode="min", factor=float(cfg["lr_decay_factor"]),
@@ -229,10 +237,10 @@ def _eval_pinball(model: InversionModel, grads: torch.Tensor, windows: torch.Ten
 
 @torch.no_grad()
 def predict_quantiles(model: InversionModel, view: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantile predictions for one observed view [P]: (inputs [48, Q], targets [48, Q])."""
+    """Quantile predictions for one observed view [P]: (inputs [48, Q], targets [48, Q]), on CPU."""
     model.eval()
-    qi, qt = model(view.unsqueeze(0))
-    return qi[0], qt[0]
+    qi, qt = model(view.to(next(model.parameters()).device).unsqueeze(0))
+    return qi[0].cpu(), qt[0].cpu()
 
 
 # --------------------------------------------------------------------------- the attack (ported loop)
@@ -266,22 +274,29 @@ def regulariser(xin: torch.Tensor, xtar: torch.Tensor, settings: dict, q: tuple 
 
 
 def invert(model: nn.Module, target: torch.Tensor, level: int, C: float | None, lr: float, houses: int,
-           windows_per_house: int, settings: dict, seed: int, quantiles: tuple | None = None) -> dict:
+           windows_per_house: int, settings: dict, seed: int, quantiles: tuple | None = None,
+           device: str | torch.device = "cpu") -> dict:
     """Optimise houses * windows_per_house fake windows against the observed view `target` [P].
 
     Their loop: init U(0, 1); Adam on (inputs, targets); total = L1 gradient distance + regularisers;
     the input gradient is replaced by its sign; after each step the windows are clamped to [0, 1] on
     every clamp_every-th step; ReduceLROnPlateau steps on the total. steps + 1 iterations, as in their
     range(0, num_attack_steps + 1). restarts > 1 keeps the restart with the lowest gradient loss.
+    Runs on `device` (a copy of the model); the init is drawn on CPU, so it is the same on every device.
+    The returned recon is on CPU.
     """
+    model = copy.deepcopy(model).to(device)
+    target = target.to(device)
+    if quantiles is not None:
+        quantiles = tuple(q.to(device) for q in quantiles)
     K = houses * windows_per_house
     steps = num_steps(settings, K)
     log_every = max(1, steps // 200)
     best = None
     for restart in range(int(settings["restarts"])):
         g = torch.Generator().manual_seed(int(seed) + restart)
-        xin = torch.rand(K, L_IN, generator=g).requires_grad_(True)
-        xtar = torch.rand(K, L_OUT, generator=g).requires_grad_(True)
+        xin = torch.rand(K, L_IN, generator=g).to(device).requires_grad_(True)
+        xtar = torch.rand(K, L_OUT, generator=g).to(device).requires_grad_(True)
         opt = torch.optim.Adam([xin, xtar], lr=float(settings["lr"]))
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
             opt, mode="min", factor=float(settings["lr_decay_factor"]),
@@ -307,7 +322,7 @@ def invert(model: nn.Module, target: torch.Tensor, level: int, C: float | None, 
         recon = torch.cat([xin, xtar], 1).detach().view(houses, windows_per_house, -1)
         final = float(grad_match_loss(model, recon, target, level, C, lr).detach())
         if best is None or final < best["grad_loss"]:
-            best = {"recon": recon, "grad_loss": final, "trace": trace, "restart": restart, "steps": steps}
+            best = {"recon": recon.cpu(), "grad_loss": final, "trace": trace, "restart": restart, "steps": steps}
     return best
 
 
@@ -366,18 +381,21 @@ def completed(recording: str | Path, out: str | Path, settings: dict, use_invers
 
 
 def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inversion: bool = True,
-                     aux_cache: str | Path | None = None) -> dict:
+                     aux_cache: str | Path | None = None, device: str | None = "auto") -> dict:
     """Attack one recording; write DIR/<stem>__tsinverse.pt ({"rebuilt"}) and DIR/<stem>__tsinverse.json
     (diagnostics). Skips a recording whose outputs already exist with the same settings. The aux set
     comes from aux_gradients.cached_aux_samples (shared with the learned inverter through aux_cache,
-    default DIR/_aux_cache). Returns the diagnostics."""
+    default DIR/_aux_cache). device: "auto" (cuda if available), "cpu" or "cuda". Returns the diagnostics."""
     path = Path(path)
     aux_cache = Path(out) / "_aux_cache" if aux_cache is None else Path(aux_cache)
     rec = load_recording(path)
     ppath, dpath, d = output_paths(path, out)
     d.mkdir(parents=True, exist_ok=True)
     fp = fingerprint(settings, use_inversion)
-    fp_json = json.dumps(fp, sort_keys=True)
+    dev = aux_gradients.attack_device(device)
+    dname = aux_gradients.device_name(dev)
+    # Resume parts are tied to the device (unlike a finished output, see completed()).
+    fp_json = json.dumps({**fp, "device": dname}, sort_keys=True)
     done = completed(path, out, settings, use_inversion)
     if done is not None:
         print(f"[{path.stem}] complete in {out}, skipping", flush=True)
@@ -400,16 +418,17 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inve
         seeds["inversion_model"] = attack_seed(rs, rnd, -1, 0, "inversion_model")
         if part is None:
             print(f"[{path.stem}] aux samples ({S}) and inversion model", flush=True)
-            grads, wins, _dates, aux_info = aux_gradients.cached_aux_samples(rec, path, S, aux_cache)
+            grads, wins, _dates, aux_info = aux_gradients.cached_aux_samples(rec, path, S, aux_cache, dev)
             print(f"[{path.stem}] aux set {'loaded from' if aux_info['from_cache'] else 'saved to'} "
                   f"{aux_info['path']}", flush=True)
-            inv, inv_log = train_inversion_model(grads, wins, settings, seeds["inversion_model"])
-            _save({"fingerprint": fp_json, "state": inv.state_dict(), "log": json.dumps(inv_log)}, ip)
+            inv, inv_log = train_inversion_model(grads, wins, settings, seeds["inversion_model"], dev)
+            state = {k: v.cpu() for k, v in inv.state_dict().items()}
+            _save({"fingerprint": fp_json, "state": state, "log": json.dumps(inv_log)}, ip)
         else:
             cfg = settings["inversion_model"]
             inv = InversionModel(common.num_params(model), cfg["hidden"], float(cfg["dropout"]), cfg["quantiles"])
             inv.load_state_dict(part["state"])
-            inv.eval()
+            inv.to(dev).eval()
             inv_log = json.loads(part["log"])
 
     def _summary(house, part):
@@ -427,7 +446,7 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inve
                 target = rec["server_view"][h]
                 q = predict_quantiles(inv, target) if inv is not None else None
                 init_seed = attack_seed(rs, rnd, h, 0, "init")
-                res = invert(model, target, level, C_match, lr, 1, W, settings, init_seed, q)
+                res = invert(model, target, level, C_match, lr, 1, W, settings, init_seed, q, dev)
                 part = {"fingerprint": fp_json, "recon": res["recon"][0], "grad_loss": res["grad_loss"],
                         "trace": json.dumps(res["trace"]), "steps": res["steps"], "restart": res["restart"],
                         "init_seed": init_seed}
@@ -442,7 +461,7 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inve
         if part is None:
             q = predict_quantiles(inv, mean_view) if inv is not None else None
             init_seed = attack_seed(rs, rnd, -1, 0, "init")
-            res = invert(model, mean_view, 3, C, lr, n, W, settings, init_seed, q)
+            res = invert(model, mean_view, 3, C, lr, n, W, settings, init_seed, q, dev)
             part = {"fingerprint": fp_json, "recon": res["recon"].reshape(n * W, -1), "grad_loss": res["grad_loss"],
                     "trace": json.dumps(res["trace"]), "steps": res["steps"], "restart": res["restart"],
                     "init_seed": init_seed}
@@ -453,8 +472,8 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, use_inve
 
     diagnostics = {
         "recording": path.name, "attack": ATTACK, "level": level, "eps": rec["eps"], "n": n, "nb": rec["nb"],
-        "round": rnd, "rebuilt_shape": list(rebuilt.shape), "seeds": seeds,
-        "fingerprint": json.loads(fp_json),
+        "round": rnd, "rebuilt_shape": list(rebuilt.shape), "seeds": seeds, "device": dname,
+        "fingerprint": json.loads(json.dumps(fp, sort_keys=True)),
         "inversion_model": inv_log,
         "inversions": attacks,
     }
@@ -484,6 +503,8 @@ def main(argv=None) -> int:
                    help="attack output directory (eval.score_all --attacks), default attack_outputs")
     p.add_argument("--aux-cache", default=None,
                    help="aux-set cache directory, shared with attacks.learned_inverter (default OUT/_aux_cache)")
+    p.add_argument("--device", default="auto", choices=list(aux_gradients.DEVICES),
+                   help="auto (default): cuda if available, else cpu")
     p.add_argument("--no-inversion-model", action="store_true",
                    help="TESTS ONLY: skip the inversion model and its bounds term (not a grid option)")
     p.add_argument("--steps", type=int, default=None, help=argparse.SUPPRESS)          # tests only
@@ -500,7 +521,7 @@ def main(argv=None) -> int:
     settings = load_settings(over)
     use_inv = bool(settings["inversion_model"]["enabled"]) and not a.no_inversion_model
     for r in a.recording:
-        attack_recording(r, a.out, settings, use_inv, a.aux_cache)
+        attack_recording(r, a.out, settings, use_inv, a.aux_cache, a.device)
     return 0
 
 

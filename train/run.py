@@ -23,6 +23,7 @@ import sys
 from flwr.simulation import run_simulation
 
 from attacks.recording import load_recording
+from train.env import cpu_only
 from train.app import backend_config, make_client_app, make_server_app
 from train.recorder import recording_path, rounds_to_record
 from train.settings import RunSettings, check_clipping_range, resolve
@@ -74,12 +75,13 @@ def run(s: RunSettings) -> None:
     check_clipping_range(s)   # before anything starts: refuses a clipping_range too close to the noise
     print(f"[{s.run_name}] houses={list(s.house_ids)} T={s.T} lr={s.lr} C={s.C} sigma={s.sigma} "
           f"run_seed={s.run_seed}", flush=True)
-    run_simulation(
-        server_app=make_server_app(s),
-        client_app=make_client_app(s),
-        num_supernodes=s.n,
-        backend_config=backend_config(s),
-    )
+    with cpu_only():   # training is always on CPU, even on a GPU runtime (README, "Devices")
+        run_simulation(
+            server_app=make_server_app(s),
+            client_app=make_client_app(s),
+            num_supernodes=s.n,
+            backend_config=backend_config(s),
+        )
     if not is_complete(s):
         raise RuntimeError(f"[{s.run_name}] the simulation ended but the run's files are incomplete")
 

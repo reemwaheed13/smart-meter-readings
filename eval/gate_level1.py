@@ -1,4 +1,6 @@
-"""Level-1 gate: must PASS before the full grid. Driven by notebooks/gate_level1.ipynb, one step per cell:
+"""Level-1 gate: must PASS before the full grid. Driven by two notebooks, one step per cell:
+notebooks/gate_level1_train.ipynb (CPU runtime: calibration, train) and notebooks/gate_level1_attack.ipynb
+(GPU runtime: calibration, attack, score, check).
 
     python -m eval.gate_level1 calibration --root ROOT   the frozen lr, T[n], C (exit 2 if not frozen yet)
     python -m eval.gate_level1 train       --root ROOT   the 9 level-1 runs (n x k), 27 recordings

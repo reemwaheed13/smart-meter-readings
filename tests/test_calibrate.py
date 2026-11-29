@@ -285,6 +285,6 @@ def test_calibrate_notebook_summary_reads_calibration_json(tmp_path, stub_runs):
     out = tmp_path / "cal"
     cal.calibrate(out, _null_config(tmp_path))
     nb = json.loads((REPO / "notebooks/calibrate.ipynb").read_text())
-    cell = next("".join(c["source"]) for c in nb["cells"] if "".join(c["source"]).startswith("# f. Summary"))
+    cell = next("".join(c["source"]) for c in nb["cells"] if "\n# f. Summary" in "\n" + "".join(c["source"]))
     pytest.importorskip("pandas")
     exec(compile(cell, "calibrate.ipynb:f", "exec"), {"OUT": str(out)})

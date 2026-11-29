@@ -40,6 +40,11 @@ Outputs, per recording, in DIR (README, "Attack output format"):
                                           seeds, the aux set used). No scores.
 Resumable: a recording whose outputs exist with the same settings (and aux key) is skipped; otherwise
 it is redone.
+
+Device: --device auto (default) trains on cuda if available, else cpu (aux_gradients.attack_device); the .json
+records it. The network is initialised on CPU (the same weights on every device) and then moved; the aux set
+is the one made on the same device (the device is in the aux cache key). A finished output is reused on any
+device: the device is left out of the fingerprint.
 """
 from __future__ import annotations
 
@@ -119,7 +124,7 @@ def matched_mse(out: torch.Tensor, true: torch.Tensor) -> torch.Tensor:
     for b in range(cost.shape[0]):
         rows, cols = linear_sum_assignment(cost[b])
         perm[b, rows] = cols                                  # out[b, k] <-> true[b, perm[b, k]]
-    idx = torch.from_numpy(perm).unsqueeze(-1).expand(-1, -1, true.shape[-1])
+    idx = torch.from_numpy(perm).to(true.device).unsqueeze(-1).expand(-1, -1, true.shape[-1])
     return ((out - torch.gather(true, 1, idx)) ** 2).mean()
 
 
@@ -150,16 +155,18 @@ def _eval_loss(model: Inverter, g: torch.Tensor, p: torch.Tensor, w: torch.Tenso
 
 
 def train(grads: torch.Tensor, prior: torch.Tensor, windows: torch.Tensor, settings: dict,
-          init_seed: int, shuffle_seed: int) -> tuple[Inverter, dict]:
-    """Train on aux samples: grads [S, P], prior [S, K, 96], windows [S, K, 96]. Returns the best model
-    (eval mode) by held-out matched MSE, epoch 0 = untrained included, and the training log."""
+          init_seed: int, shuffle_seed: int, device: str | torch.device = "cpu") -> tuple[Inverter, dict]:
+    """Train on aux samples: grads [S, P], prior [S, K, 96], windows [S, K, 96], on `device` (initialised on
+    CPU). Returns the best model (eval mode, on `device`) by held-out matched MSE, epoch 0 = untrained
+    included, and the training log."""
     S, K = grads.shape[0], windows.shape[1]
     n_val = max(1, int(round(S * float(settings["val_fraction"])))) if S > 2 else 0
     tr, va = slice(0, S - n_val), slice(S - n_val, S)
     epochs, bs = int(settings["epochs"]), int(settings["batch_size"])
-    with torch.random.fork_rng(devices=[]):          # init and dropout draw from torch's global RNG
+    with torch.random.fork_rng(devices=aux_gradients.rng_devices(device)):   # init and dropout: global RNG
         torch.manual_seed(init_seed)
-        model = Inverter(grads.shape[1], K, settings["hidden"], float(settings["dropout"]))
+        model = Inverter(grads.shape[1], K, settings["hidden"], float(settings["dropout"])).to(device)
+        grads, prior, windows = grads.to(device), prior.to(device), windows.to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=float(settings["lr"]))
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
             opt, mode="min", factor=float(settings["lr_decay_factor"]),
@@ -208,25 +215,28 @@ def output_paths(recording: str | Path, out: str | Path) -> tuple[Path, Path]:
 
 @torch.no_grad()
 def rebuild(model: Inverter, rec: dict, mode: str) -> torch.Tensor:
-    """Apply the trained inverter to the recording: [n, 4, 96] at levels 1-2, [4n, 96] at level 3."""
+    """Apply the trained inverter to the recording: [n, 4, 96] at levels 1-2, [4n, 96] at level 3 (on CPU)."""
     model.eval()
+    dev = next(model.parameters()).device
     level, n, W = rec["level"], rec["n"], rec["true_windows"].shape[1]
     if level in (1, 2):
-        p = priors(rec["dates"], 1, mode).unsqueeze(0).expand(n, -1, -1)
-        return model(rec["server_view"].float(), p).reshape(n, W, WINDOW)
-    p = priors(rec["dates"], n, mode).unsqueeze(0)
-    return model(rec["server_view"].float().unsqueeze(0), p)[0]
+        p = priors(rec["dates"], 1, mode).unsqueeze(0).expand(n, -1, -1).to(dev)
+        return model(rec["server_view"].float().to(dev), p).reshape(n, W, WINDOW).cpu()
+    p = priors(rec["dates"], n, mode).unsqueeze(0).to(dev)
+    return model(rec["server_view"].float().to(dev).unsqueeze(0), p)[0].cpu()
 
 
-def _aux_key(path: Path, rec: dict, settings: dict) -> dict:
+def _aux_key(path: Path, rec: dict, settings: dict, device: str | torch.device = "cpu") -> dict:
     rs = common.run_seed(rec["n"], rec["nb"])
     return aux_gradients.cache_key(path, rec["level"], rec["C"], rec["sigma"], rec["n"], int(settings["aux_samples"]),
-                                   aux_gradients.aux_seed(rs, rec["round"]), rec["true_windows"].shape[1], rec["lr"])
+                                   aux_gradients.aux_seed(rs, rec["round"]), rec["true_windows"].shape[1], rec["lr"],
+                                   device)
 
 
 def _fingerprint(path: Path, rec: dict, settings: dict) -> dict:
-    return json.loads(json.dumps({"version": VERSION, "settings": settings, "aux": _aux_key(path, rec, settings)},
-                                 sort_keys=True))
+    """Settings + the aux key WITHOUT the device: a finished output is reused on any device."""
+    aux = {k: v for k, v in _aux_key(path, rec, settings).items() if k != "device"}
+    return json.loads(json.dumps({"version": VERSION, "settings": settings, "aux": aux}, sort_keys=True))
 
 
 def completed(path: str | Path, out: str | Path, settings: dict, rec: dict | None = None) -> dict | None:
@@ -243,9 +253,11 @@ def completed(path: str | Path, out: str | Path, settings: dict, rec: dict | Non
     return done if done.get("fingerprint") == _fingerprint(path, rec, settings) else None
 
 
-def attack_recording(path: str | Path, out: str | Path, settings: dict, aux_cache: str | Path | None = None) -> dict:
+def attack_recording(path: str | Path, out: str | Path, settings: dict, aux_cache: str | Path | None = None,
+                     device: str | None = "auto") -> dict:
     """Train the inverter on the recording's aux set and write DIR/<stem>__inverter.{pt,json}. Skips a
-    recording whose outputs exist with the same settings. Returns the diagnostics."""
+    recording whose outputs exist with the same settings. device: "auto" (cuda if available), "cpu" or
+    "cuda". Returns the diagnostics."""
     path = Path(path)
     rec = load_recording(path)
     aux_cache = Path(out) / "_aux_cache" if aux_cache is None else Path(aux_cache)
@@ -254,20 +266,22 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, aux_cach
     rs = common.run_seed(n, rec["nb"])
     S, mode = int(settings["aux_samples"]), settings["blind"]
     H = n if level == 3 else 1
-    aux_key = _aux_key(path, rec, settings)
+    dev = aux_gradients.attack_device(device)
+    aux_key = _aux_key(path, rec, settings, dev)
     fp = _fingerprint(path, rec, settings)
     done = completed(path, out, settings, rec)
     if done is not None:
         print(f"[{path.stem}] complete in {out}, skipping", flush=True)
         return done
 
-    grads, windows, dates, aux_info = aux_gradients.cached_aux_samples(rec, path, S, aux_cache)
+    grads, windows, dates, aux_info = aux_gradients.cached_aux_samples(rec, path, S, aux_cache, dev)
     print(f"[{path.stem}] aux set ({S}) {'loaded from' if aux_info['from_cache'] else 'saved to'} "
           f"{aux_info['path']}", flush=True)
     seeds = {"run_seed": rs, "round": rnd, "aux": aux_key["seed"],
              "model_init": inverter_seed(rs, rnd, -1, "model_init"),
              "shuffle": inverter_seed(rs, rnd, -1, "shuffle")}
-    model, log = train(grads, aux_priors(dates, H, mode), windows, settings, seeds["model_init"], seeds["shuffle"])
+    model, log = train(grads, aux_priors(dates, H, mode), windows, settings, seeds["model_init"], seeds["shuffle"],
+                       dev)
     rebuilt = rebuild(model, rec, mode).contiguous()
 
     Path(out).mkdir(parents=True, exist_ok=True)
@@ -276,6 +290,7 @@ def attack_recording(path: str | Path, out: str | Path, settings: dict, aux_cach
     tmp.replace(ppath)
     diagnostics = {"recording": path.name, "attack": ATTACK, "level": level, "eps": rec["eps"], "n": n,
                    "nb": rec["nb"], "round": rnd, "rebuilt_shape": list(rebuilt.shape), "seeds": seeds,
+                   "device": aux_gradients.device_name(dev),
                    "aux": {"path": aux_info["path"], "from_cache": aux_info["from_cache"],
                            "noise_std": aux_gradients.noise_std(level, rec["sigma"], n)},
                    "training": log, "fingerprint": fp}
@@ -294,6 +309,8 @@ def main(argv=None) -> int:
     p.add_argument("--out", default="attack_outputs", help="attack output directory (eval.score_all --attacks)")
     p.add_argument("--aux-cache", default=None,
                    help="aux-set cache directory, shared with attacks.ts_inverse (default OUT/_aux_cache)")
+    p.add_argument("--device", default="auto", choices=list(aux_gradients.DEVICES),
+                   help="auto (default): cuda if available, else cpu")
     p.add_argument("--epochs", type=int, default=None, help=argparse.SUPPRESS)         # tests only
     p.add_argument("--aux-samples", type=int, default=None, help=argparse.SUPPRESS)    # tests only
     a = p.parse_args(argv)
@@ -302,7 +319,7 @@ def main(argv=None) -> int:
     if settings["blind"] not in ("same_date", "weekday"):
         raise ValueError(f"attacks.learned_inverter.blind must be same_date or weekday, got {settings['blind']!r}")
     for r in a.recording:
-        attack_recording(r, a.out, settings, a.aux_cache)
+        attack_recording(r, a.out, settings, a.aux_cache, a.device)
     return 0
 
 

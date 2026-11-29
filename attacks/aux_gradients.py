@@ -33,6 +33,11 @@ of that sample's houses. Two seeded streams: the window draw (houses, dates) and
 
 Data access is through data.py only (attacker_houses, valid_dates and get_windows), always on the
 train split. The blind guess lives in eval/baseline.py.
+
+Device (attacks only; training in train/ always runs on CPU): attack_device() is cuda if available, else cpu.
+Every random draw (houses, dates, noise) comes from CPU torch.Generators, so the windows, dates and noise of a
+seed are the same on any device; only the gradients are computed on the device (their last bits can differ
+between devices). The device is part of the cache key, so a set made on one device is never reused on another.
 """
 from __future__ import annotations
 
@@ -50,6 +55,32 @@ import data
 SPLIT = "train"
 MAX_DRAWS = 100   # attempts per sample to find houses sharing enough valid train dates
 VERSION = "aux-2"  # bump when the samples change; part of the cache key
+DEVICES = ("auto", "cpu", "cuda")
+
+
+# --------------------------------------------------------------------------- device (attacks only)
+
+def attack_device(choice: str | None = "auto") -> torch.device:
+    """The attacks' device: "auto" (or None) = cuda if available, else cpu. Never used by train/."""
+    choice = choice or "auto"
+    if choice not in DEVICES:
+        raise ValueError(f"device must be one of {DEVICES}, got {choice!r}")
+    if choice == "auto":
+        choice = "cuda" if torch.cuda.is_available() else "cpu"
+    if choice == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("device cuda requested but torch.cuda.is_available() is False")
+    return torch.device(choice)
+
+
+def device_name(device: str | torch.device) -> str:
+    """"cpu" or "cuda" (the device type, without an index): what the outputs and the cache key record."""
+    return torch.device(device).type
+
+
+def rng_devices(device: str | torch.device) -> list:
+    """Devices whose RNG torch.random.fork_rng must fork besides the CPU's (cuda: dropout draws there)."""
+    d = torch.device(device)
+    return [d.index or 0] if d.type == "cuda" else []
 
 
 def _model(global_model: dict) -> torch.nn.Module:
@@ -85,7 +116,7 @@ def noise_seed(seed: int) -> int:
 
 def aux_samples(global_model: dict, level: int, C: float | None, n: int, lr: float, num_samples: int,
                 seed: int, *, sigma: float | None = None, windows_per_house: int | None = None,
-                return_dates: bool = False):
+                return_dates: bool = False, device: str | torch.device = "cpu"):
     """num_samples attacker-pool samples at the recorded weights, with the level's noise.
 
     Returns (grads [S, P], windows [S, H*W, 96]) and, with return_dates, the dates [S][W] of each
@@ -93,6 +124,9 @@ def aux_samples(global_model: dict, level: int, C: float | None, n: int, lr: flo
     W = windows_per_house (default experiment.windows_per_round = 4). Level 3: the sample's windows are
     house-major (house 0's W windows, then house 1's, ...), and its gradient is the mean over the H
     houses of common.protect(local_update, 3, C, sigma, n).
+
+    The gradients are computed on `device`; clipping, noise (CPU generator) and the returned tensors are on
+    CPU, so a seed gives the same windows, dates and noise on every device.
     """
     if level not in (1, 2, 3):
         raise ValueError(f"unknown level {level}")
@@ -129,7 +163,7 @@ def aux_samples(global_model: dict, level: int, C: float | None, n: int, lr: flo
         win = data.get_windows([pool[h]], ds, SPLIT)[0]                 # [len(ds), 96]
         cache.update({(h, d): win[j] for j, d in enumerate(ds)})
 
-    model = _model(global_model)
+    model = _model(global_model).to(device)
     gnoise = torch.Generator().manual_seed(noise_seed(seed))
     grads = torch.empty(num_samples, common.num_params(model))
     windows = torch.empty(num_samples, H * W, 2 * common.INPUT_LEN)
@@ -138,7 +172,7 @@ def aux_samples(global_model: dict, level: int, C: float | None, n: int, lr: flo
         for j, h in enumerate(hs):
             w = torch.stack([cache[(h, d)] for d in ds])
             windows[s, j * W:(j + 1) * W] = w
-            g_h = common.local_update(model, w, lr)
+            g_h = common.local_update(model, w.to(device), lr).cpu()
             views.append(common.protect(g_h, level, C, sigma, n, generator=gnoise))
         grads[s] = torch.stack(views).mean(0)
     if return_dates:
@@ -149,12 +183,13 @@ def aux_samples(global_model: dict, level: int, C: float | None, n: int, lr: flo
 # --------------------------------------------------------------------------- one aux set per recording
 
 def cache_key(recording: str, level: int, C: float | None, sigma: float | None, n: int, num_samples: int,
-              seed: int, windows_per_house: int, lr: float) -> dict:
-    """Everything the aux set depends on. The recording name stands for its weights and round."""
+              seed: int, windows_per_house: int, lr: float, device: str | torch.device = "cpu") -> dict:
+    """Everything the aux set depends on. The recording name stands for its weights and round. The device
+    is in it, so a set computed on one device is never loaded on another."""
     return {"version": VERSION, "recording": Path(recording).name, "level": int(level),
             "C": None if C is None else float(C), "sigma": float(sigma or 0.0), "n": int(n),
             "num_samples": int(num_samples), "seed": int(seed), "windows_per_house": int(windows_per_house),
-            "lr": float(lr)}
+            "lr": float(lr), "device": device_name(device)}
 
 
 def cache_path(cache_dir: str | Path, key: dict) -> Path:
@@ -162,15 +197,17 @@ def cache_path(cache_dir: str | Path, key: dict) -> Path:
     return Path(cache_dir) / f"{Path(key['recording']).stem}__aux_{h}.pt"
 
 
-def cached_aux_samples(rec: dict, recording: str | Path, num_samples: int, cache_dir: str | Path | None):
+def cached_aux_samples(rec: dict, recording: str | Path, num_samples: int, cache_dir: str | Path | None,
+                       device: str | torch.device = "cpu"):
     """The recording's aux set (grads, windows, dates), seeded with aux_seed(run_seed(n, nb), round) and
-    noised as the recording's level and sigma. Loaded from cache_dir if a file with the same key exists,
-    else computed and saved there (atomically). cache_dir None: computed, not saved.
+    noised as the recording's level and sigma, gradients computed on `device`. Loaded from cache_dir if a
+    file with the same key (device included) exists, else computed and saved there (atomically).
+    cache_dir None: computed, not saved. The returned tensors are on CPU.
     Returns (grads, windows, dates, info) with info = {"key", "path", "from_cache"}."""
     level, n, C, sigma, lr = rec["level"], rec["n"], rec["C"], rec["sigma"], rec["lr"]
     W = rec["true_windows"].shape[1]
     seed = aux_seed(common.run_seed(n, rec["nb"]), rec["round"])
-    key = cache_key(recording, level, C, sigma, n, num_samples, seed, W, lr)
+    key = cache_key(recording, level, C, sigma, n, num_samples, seed, W, lr, device)
     path = cache_path(cache_dir, key) if cache_dir is not None else None
     if path is not None and path.exists():
         try:
@@ -181,7 +218,7 @@ def cached_aux_samples(rec: dict, recording: str | Path, num_samples: int, cache
         except Exception:
             pass                                 # unreadable or another key: recompute
     grads, windows, dates = aux_samples(rec["global_model"], level, C, n, lr, num_samples, seed, sigma=sigma,
-                                        windows_per_house=W, return_dates=True)
+                                        windows_per_house=W, return_dates=True, device=device)
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".pt.tmp")

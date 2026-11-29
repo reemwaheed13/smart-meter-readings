@@ -117,7 +117,7 @@ def test_output_shapes_range_and_weights_only(tmp_path, level, n):
     assert diag["rebuilt_shape"] == list(rebuilt.shape) and len(diag["training"]["history"]) == 1
     assert diag["seeds"]["run_seed"] == common.run_seed(n, 0)
     assert diag["aux"]["noise_std"] == aux_gradients.noise_std(level, rec["sigma"], n)
-    assert set(diag) == {"recording", "attack", "level", "eps", "n", "nb", "round", "rebuilt_shape", "seeds",
+    assert set(diag) == {"recording", "attack", "level", "eps", "n", "nb", "round", "rebuilt_shape", "seeds", "device",
                          "aux", "training", "fingerprint"}                          # diagnostics only, no scores
 
 

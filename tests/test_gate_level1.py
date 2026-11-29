@@ -63,14 +63,14 @@ def tiny_attacks(monkeypatch):
         {"epochs": 1, "aux_samples": 16, **(over or {})}))
     calls = []
 
-    def runner(attack, p, out, aux, fail=()):
+    def runner(attack, p, out, aux, device, fail=()):
         calls.append((p.name, attack))
         if (p.name, attack) in fail:
             return False
         if attack == "tsinverse":
-            ts_inverse.attack_recording(p, out, ts_inverse.load_settings(), True, aux)
+            ts_inverse.attack_recording(p, out, ts_inverse.load_settings(), True, aux, device)
         else:
-            learned_inverter.attack_recording(p, out, learned_inverter.load_settings(), aux)
+            learned_inverter.attack_recording(p, out, learned_inverter.load_settings(), aux, device)
         return True
     return runner, calls
 

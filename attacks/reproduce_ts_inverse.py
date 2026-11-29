@@ -45,8 +45,12 @@ Window choice: a torch.Generator seeded with the seed picks the date(s) from the
 The inversion model's aux samples come from the attacker pool (attacks/aux_gradients.py); theirs came
 from the attacked series' own val/test splits.
 
-Resumable: each (row, seed) is saved under DIR/parts and reused if its settings are unchanged.
+Resumable: each (row, seed) is saved under DIR/parts and reused if its settings are unchanged; a seed already
+in DIR/parts is never redone. The device is NOT part of that check: parts made on CPU are reused on a GPU
+runtime and the other way round (each part records its device; reproduction.json lists them per row).
 Writes DIR/reproduction.json and prints the table.
+
+Device: --device auto (default) = cuda if available, else cpu (aux_gradients.attack_device).
 """
 from __future__ import annotations
 
@@ -118,7 +122,7 @@ def pick_dates(house: str, seed: int, windows: int) -> list[str]:
     return [dates[i] for i in sorted(torch.randperm(len(dates), generator=g)[:windows].tolist())]
 
 
-def run_one(row: str, seed: int, house: str, settings: dict, use_inv: bool) -> dict:
+def run_one(row: str, seed: int, house: str, settings: dict, use_inv: bool, device="cpu") -> dict:
     W = ROWS[row]["windows"]
     model = attacked_state(seed)
     dates = pick_dates(house, seed, W)
@@ -127,14 +131,16 @@ def run_one(row: str, seed: int, house: str, settings: dict, use_inv: bool) -> d
     q, inv_log = None, None
     if use_inv:
         grads, wins = aux_gradients.aux_samples(model.state_dict(), 1, None, 1, LR, int(settings["aux_samples"]),
-                                                _seed(seed, row, "aux"), windows_per_house=W)
-        inv, inv_log = ts_inverse.train_inversion_model(grads, wins, settings, _seed(seed, row, "inversion_model"))
+                                                _seed(seed, row, "aux"), windows_per_house=W, device=device)
+        inv, inv_log = ts_inverse.train_inversion_model(grads, wins, settings, _seed(seed, row, "inversion_model"),
+                                                        device)
         q = ts_inverse.predict_quantiles(inv, target)
-    res = ts_inverse.invert(model, target, 1, None, LR, 1, W, settings, _seed(seed, row, "init"), q)
+    res = ts_inverse.invert(model, target, 1, None, LR, 1, W, settings, _seed(seed, row, "init"), q, device)
     t = true.numpy()
     recon = match_windows(res["recon"][0].numpy(), t)               # the attacker does not know the order
     blind = match_windows(blind_guess(dates, BLIND), t)
-    return {"row": row, "seed": seed, "house": house, "dates": dates, "steps": res["steps"],
+    return {"row": row, "seed": seed, "house": house, "dates": dates, "device": aux_gradients.device_name(device),
+            "steps": res["steps"],
             "grad_loss": res["grad_loss"], "trace": res["trace"], "inversion_model": inv_log,
             "attack": window_metrics(t, recon), "blind": window_metrics(t, blind), "recon": recon.tolist(),
             "true": true.tolist()}
@@ -150,6 +156,8 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--house", default=None, help="house ID (default: the first house of neighbourhood n=5, k=0)")
     p.add_argument("--rows", nargs="+", default=list(ROWS), choices=list(ROWS))
+    p.add_argument("--device", default="auto", choices=list(aux_gradients.DEVICES),
+                   help="auto (default): cuda if available, else cpu")
     p.add_argument("--allow-fake", action="store_true", help=argparse.SUPPRESS)        # tests only
     p.add_argument("--seeds", type=int, nargs="+", default=None, help=argparse.SUPPRESS)
     p.add_argument("--steps", type=int, default=None, help=argparse.SUPPRESS)
@@ -163,6 +171,8 @@ def main(argv=None) -> int:
     seeds = a.seeds or list(cfg["seeds"])
     house = a.house or data.get_neighbourhood(5, 0)[0]
     out = Path(a.out)
+    device = aux_gradients.attack_device(a.device)
+    print(f"device: {device}", flush=True)
     (out / "parts").mkdir(parents=True, exist_ok=True)
 
     test_over = {}
@@ -191,14 +201,17 @@ def main(argv=None) -> int:
                 except ValueError:
                     part = None
             if part is None:
-                print(f"--- {row}, seed {seed}", flush=True)
-                part = {**run_one(row, seed, house, settings, use_inv), "fingerprint": fp}
+                print(f"--- {row}, seed {seed} ({device})", flush=True)
+                part = {**run_one(row, seed, house, settings, use_inv, device), "fingerprint": fp}
                 tmp = pp.with_suffix(".tmp")
                 tmp.write_text(json.dumps(part))
                 tmp.replace(pp)
+            else:
+                print(f"--- {row}, seed {seed}: done in {pp.name}, skipping", flush=True)
             parts.append(part)
         results[row] = {"label": spec["label"], "windows": spec["windows"], "seeds": seeds,
                         "steps": parts[0]["steps"],
+                        "devices": {str(pt["seed"]): pt.get("device", "cpu") for pt in parts},
                         "attack": {k: _mean_std([pt["attack"][k] for pt in parts]) for k in METRICS},
                         "blind": {k: _mean_std([pt["blind"][k] for pt in parts]) for k in METRICS}}
     summary = {"house": house, "paper_table2_fcn_london_b1": cfg["paper_fcn_london_b1"],
