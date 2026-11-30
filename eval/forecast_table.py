@@ -3,8 +3,8 @@
     python -m eval.forecast_table --logs logs --out results
 
 Reads every logs/L{level}_eps{eps}_n{n}_nb{k}_test.json (written by train.run after round T) and
-writes results/forecast.csv and results/forecast.md: mean test MAE and RMSE over the
-neighbourhoods k, with the standard error.
+writes results/forecast.csv, results/forecast.md and results/forecast.tex (LaTeX): mean test MAE and RMSE over
+the neighbourhoods k, with the standard error.
 """
 from __future__ import annotations
 
@@ -57,19 +57,42 @@ def to_markdown(s: pd.DataFrame) -> str:
     return "\n".join(lines) + "\n"
 
 
-def main():
+def to_latex(s: pd.DataFrame) -> str:
+    """The same table as to_markdown, as a LaTeX tabular (booktabs)."""
+    def pm(m, se):
+        return f"{m:.4f}" if pd.isna(se) else f"{m:.4f} $\\pm$ {se:.4f}"
+
+    lines = ["\\begin{tabular}{rlrll}", "\\toprule",
+             "Level & $\\varepsilon$ & Houses & Test MAE (kWh) & Test RMSE (kWh) \\\\", "\\midrule"]
+    for r in s.itertuples():
+        eps = "none" if r.eps == 0 else f"{r.eps:g}"
+        lines.append(f"{int(r.level)} & {eps} & {int(r.n)} & {pm(r.mae_kwh, r.mae_se)} & {pm(r.rmse_kwh, r.rmse_se)} \\\\")
+    lines += ["\\bottomrule", "\\end{tabular}"]
+    return "\n".join(lines) + "\n"
+
+
+def write(s: pd.DataFrame, out: str) -> list[str]:
+    """forecast.csv, forecast.md and forecast.tex in out; returns the paths."""
+    os.makedirs(out, exist_ok=True)
+    paths = [os.path.join(out, f) for f in ("forecast.csv", "forecast.md", "forecast.tex")]
+    s.to_csv(paths[0], index=False)
+    with open(paths[1], "w") as f:
+        f.write(to_markdown(s))
+    with open(paths[2], "w") as f:
+        f.write(to_latex(s))
+    return paths
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--logs", default="logs")
     ap.add_argument("--out", default="results")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     df = collect(args.logs)
     if df.empty:
         raise SystemExit(f"No *_test.json files in {args.logs}")
     s = summarise(df)
-    os.makedirs(args.out, exist_ok=True)
-    s.to_csv(os.path.join(args.out, "forecast.csv"), index=False)
-    with open(os.path.join(args.out, "forecast.md"), "w") as f:
-        f.write(to_markdown(s))
+    write(s, args.out)
     print(to_markdown(s))
 
 

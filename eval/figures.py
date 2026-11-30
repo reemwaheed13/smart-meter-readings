@@ -2,11 +2,13 @@
 figures.py - the main results figure: attack error vs number of houses,
 one line per protection level and epsilon, one panel per attack.
 
-    python -m eval.figures --results results [--round 1]
+    python -m eval.figures --results results [--round 1 | --positions]
 
 Lower sMAPE = attack rebuilt the curves better. The grey dashed line is blind guessing:
 a line at or above it means the attack learned nothing useful.
-Writes results/fig_attack_vs_houses_r{round}.png
+Writes results/fig_attack_vs_houses_r{round}.png, or with --positions (the full grid's Figure 1) one figure per
+attacked round position, results/fig_attack_vs_houses_{first,middle,last}.png: rounds 1, (T+1)//2 and T, where T
+depends on n (config.yaml calibration.T), so each n contributes its own round number.
 """
 from __future__ import annotations
 
@@ -30,8 +32,30 @@ SERIES = [
 INK, QUIET, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
 
 
-def plot(summary, path, rnd):
-    s = summary[summary["round"] == rnd]
+POSITIONS = ("first", "middle", "last")
+
+
+def position_rounds(T_by_n: dict) -> dict:
+    """{position: {n: round}}: the attacked rounds 1, (T+1)//2 and T of each n (train.recorder.rounds_to_record)."""
+    T_by_n = {int(n): int(T) for n, T in T_by_n.items()}
+    return {"first": {n: 1 for n in T_by_n}, "middle": {n: (T + 1) // 2 for n, T in T_by_n.items()},
+            "last": dict(T_by_n)}
+
+
+def select_rounds(summary, rounds_by_n: dict):
+    """The rows whose round is rounds_by_n[n] for their n."""
+    want = summary["n"].map(lambda n: rounds_by_n.get(int(n)))
+    return summary[summary["round"] == want]
+
+
+def plot(summary, path, rnd, label=None):
+    """rnd: one round number, or {n: round} (a round position, label e.g. "first")."""
+    if isinstance(rnd, dict):
+        s = select_rounds(summary, rnd)
+        label = label or ", ".join(f"n={n}: {r}" for n, r in sorted(rnd.items()))
+    else:
+        s = summary[summary["round"] == rnd]
+        label = label or str(rnd)
     attacks = [a for a in ("inverter", "tsinverse") if a in set(s["attack"])]
     titles = {"inverter": "Learned inverter", "tsinverse": "TS-Inverse"}
     fig, axes = plt.subplots(1, len(attacks), figsize=(5 * len(attacks), 3.8), sharey=True, squeeze=False)
@@ -56,19 +80,37 @@ def plot(summary, path, rnd):
     axes[0][0].set_ylabel("Attack sMAPE (%), lower = more leakage", color=INK)
     handles, labels = axes[0][0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="lower center", ncol=4, frameon=False, fontsize=8.5)
-    fig.suptitle(f"How well each attack rebuilds a house's curve (round {rnd}); bars = ±2 SE",
+    fig.suptitle(f"How well each attack rebuilds a house's curve (round {label}); bars = ±2 SE",
                  x=0.02, ha="left", fontsize=11, color=INK)
     fig.tight_layout(rect=(0, 0.12, 1, 1))
     fig.savefig(path, dpi=200)
     plt.close(fig)
 
 
-def main():
+def plot_positions(summary, out_dir, T_by_n: dict) -> list[str]:
+    """Figure 1 of the full grid: one figure per attacked round position (first, (T+1)//2, T). Returns the paths."""
+    paths = []
+    for pos, rounds in position_rounds(T_by_n).items():
+        path = os.path.join(out_dir, f"fig_attack_vs_houses_{pos}.png")
+        tag = {"first": "1", "middle": "(T+1)//2", "last": "T"}[pos]
+        plot(summary, path, rounds, label=f"{tag}: " + ", ".join(f"n={n}→{r}" for n, r in sorted(rounds.items())))
+        paths.append(path)
+    return paths
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default="results")
     ap.add_argument("--round", type=int, default=None, help="default: every attacked round")
-    args = ap.parse_args()
+    ap.add_argument("--positions", action="store_true",
+                    help="one figure per round position (first, (T+1)//2, T) with T[n] from config.yaml")
+    args = ap.parse_args(argv)
     summary = pd.read_csv(os.path.join(args.results, "summary.csv"))
+    if args.positions:
+        import common
+        for path in plot_positions(summary, args.results, common.load_config()["calibration"]["T"]):
+            print(f"wrote {path}")
+        return
     rounds = [args.round] if args.round else sorted(summary["round"].unique())
     for r in rounds:
         path = os.path.join(args.results, f"fig_attack_vs_houses_r{r}.png")

@@ -97,6 +97,7 @@ common.py          shared model, local update, protection, seeds (used by client
 data.py            data interface: routes to data_real.py (default) or data_fake.py (SMART_METER_DATA=fake)
 data_real.py       real London Smartmeter 2013 loader; `python data_real.py prepare` builds the cleaned .npz
 data_fake.py       random stand-in with the same interface (the tests use it)
+drive_io.py        Drive-safe file handling for the full grid (local scratch, publish + verify, duplicate scan)
 requirements.txt   exact pinned versions (flwr pinned: SecAgg+ APIs change between versions)
 data/              raw dataset files (gitignored, download locally)
 train/             Flower FedSGD: client, strategy, server/client apps, recorder, entry point (train.run),
@@ -104,13 +105,14 @@ train/             Flower FedSGD: client, strategy, server/client apps, recorder
 attacks/           learned inverter, TS-Inverse (ts_inverse.py, ts_inverse_batch.py, reproduce_ts_inverse.py;
                    CC BY-SA 4.0, see LICENSE-THIRD-PARTY), aux_gradients.py (shared); recording.py loads and checks
                    a recording; pipeline.py runs both attacks (shards, workers); bench.py times TS-Inverse
-eval/              blind guess, scoring, result tables and figures (see "Evaluation")
+eval/              blind guess, scoring, result tables and figures (see "Evaluation"); the full grid's steps
+                   (eval/grid.py) and its Tier A extras (eval/grid_extra.py), see "Full grid"
 recordings/        attack recordings (gitignored; they go to the shared Drive, never git)
 logs/              per-round CSV logs and test error (gitignored)
 tests/             pytest tests
 notebooks/         CPU runtime (training): colab_run.ipynb (the Stage 4 check), calibrate.ipynb (calibration),
-                   gate_level1_train.ipynb; GPU runtime (attacks): attack_ts_inverse.ipynb (both attacks),
-                   gate_level1_attack.ipynb; outputs on Google Drive (see "Devices")
+                   gate_level1_train.ipynb, grid_train.ipynb; GPU runtime (attacks): attack_ts_inverse.ipynb (both
+                   attacks), gate_level1_attack.ipynb, grid_attack.ipynb; outputs on Google Drive (see "Devices")
 ```
 
 ## Install and test
@@ -376,6 +378,101 @@ Changes from their code:
    generator seeded with the seed. They used the first of 30 consumers in the Monash London file, min-max per series
    and split, and a shuffled loader draw.
 
+## Full grid
+
+The level-1 gate passed (`gate_level1.json`: (a) PASS; (b) mean 15.4, SE 0.889, n = 1260). The full grid is driven
+by `python -m eval.grid <step> --root ROOT` (one step per notebook cell; `--scratch` is the local working folder,
+`/content/scratch` in Colab) and two notebooks:
+
+* `notebooks/grid_train.ipynb` (CPU runtime): settings, setup, calibration, **prepare**, train. All 54 runs: level 1
+  (9), level 2 at ε ∈ {1, 8} (18), level 3 at ε ∈ {1, 8, none} (27), n ∈ {5, 10, 20}, k ∈ {0, 1, 2}. Run j of that
+  list goes to shard j mod `NUM_SHARDS`. A run whose recordings and logs are complete on Drive
+  (`train.run.is_complete`) is skipped. The 162 recordings are already on Drive, so running it now skips all 54 and
+  changes nothing.
+* `notebooks/grid_attack.ipynb` (GPU runtime): settings (`SHARD`, `NUM_SHARDS`, `WORKERS = 2`, `TRAINERS = 1`,
+  `CUDA_GRAPHS`), setup, GPU tests + benchmark, calibration, **prepare**, attacks for this shard, status (x of 324),
+  duplicate check, scoring, figures, tables, Tier A.
+
+**How to run it**
+
+1. **Prepare first, on account 1 only.** Run the prepare cell once with `SHARD = 0` on account 1 (the owner of the
+   shared folder) before any shard starts. It creates every shared folder of the grid and waits until they are
+   visible. On other accounts the cell does nothing.
+2. **One session per shard.** Each account opens its own session with its own `SHARD` (0 … `NUM_SHARDS`−1; default
+   `NUM_SHARDS = 3`), the same `NUM_SHARDS` everywhere, and runs *Run all*. Never run two sessions of one shard at once.
+3. **After a dropped session, wait 5 minutes before starting again.** The new session must be able to see the files
+   the old one wrote.
+4. **Before status and scoring:** once every shard has finished, use *Runtime → Disconnect and delete runtime*, wait 5
+   minutes, start a new runtime and *Run all* in any one account. The attack cell finds nothing left to do. Status,
+   the duplicate check, scoring, figures, tables and Tier A then run. They need all 324 outputs and no duplicates.
+
+**Drive safety** (`drive_io.py`). On accounts that reach the shared folder through "anyone with the link" + a My Drive
+shortcut, a file or folder that a session creates is invisible to that same session for about 3 minutes. A Drive API
+walk of the gate confirmed it. On accounts 2 and 3 each session re-created its own `aux_cache/shard{i}of3` folder 19
+times, about 1.5–3 minutes apart, and two `_work/<rec>` folders twice, because a folder it had just created was not yet
+visible to it. No folder was created concurrently by two accounts. The rules:
+
+* Every per-session working file lives on the runtime's local disk (`/content/scratch/...`): training runs, recording
+  copies, TS-Inverse's `_work/<rec>` parts and inversion models, aux sets, the daily-means cache, and the sentinel and
+  timing files between the worker and trainer processes. Nothing is handed between processes through Drive. Only the
+  parent process of a step touches Drive. Its subprocesses get local paths.
+* **No step creates any folder on Drive.** Only the prepare cell does. A step that finds a shared folder missing stops
+  with "run the prepare cell (python -m eval.grid prepare) ONCE on account 1".
+* Every Drive write is a finished file. It is written on local disk, then copied straight to its final name in a folder
+  that already exists, replacing a file of that name in place. There is no temporary file or rename on Drive, so no
+  same-name copy is made. Each copy is verified by waiting and retrying (polling up to 5 minutes), never by a single
+  immediate check. A local registry stops a re-run in the same session from copying a file again: Drive might not
+  show that file yet, and would then make a second one.
+* `status` and `score` (and `eval.score_all --drive-root ROOT`) refuse to run while same-name duplicates (files or
+  folders, e.g. `x (1).pt`, `recordings (1)`) exist under ROOT, and print their paths. `ROOT/_duplicates/` is skipped:
+  it holds same-name copies by design.
+* The gate's leftovers were moved to `ROOT/_duplicates/gate_leftovers/`. They are never read, and their old places
+  (`attacks/attack_outputs/_work/`, `attacks/aux_cache/`) are never read or recreated.
+* `tests/test_grid.py` simulates such a Drive (`LaggyDrive`). New files and folders stay invisible for a while.
+  Writing into an invisible folder fails as in the gate. Writing over an invisible name makes a same-name copy. Both
+  the attack step and the training step succeed under it with no duplicate, no folder created on Drive and no access
+  to `_duplicates/`.
+
+**Attack shards** (`eval.grid.shard_plan`). The split depends only on the recording names and `NUM_SHARDS`, so it is
+the same on every account:
+
+* the level-3 recordings are dealt out in turn per n, so each shard gets the same share of the expensive n = 20 ones
+  (and of n = 10 and n = 5);
+* the level-2 recordings balance the estimated cost;
+* the gate's level-1 recordings, whose outputs are reused by name, are dealt out at no cost.
+
+With `NUM_SHARDS = 3` each shard has 9 level-1 recordings (already attacked), 18 level-2 and 27 level-3 (9 per n). The
+attack cell (and `python -m eval.grid plan`) prints each shard's recording list and estimated cost before starting. The
+estimate uses a cost model from the gate's T4 timings. The aux set's share of the measured aux + inversion-model time
+is an assumption, scaled by n at level 3. Within a session, the TS-Inverse workers get their units by that cost, so the
+long level-3 n = 20 batch runs on a worker of its own and the trainer prepares its recordings early. Per recording the
+attack logs the aux-set, inversion-model, learned-inverter and TS-Inverse seconds. A batched level-3 recording's
+TS-Inverse time is its share of its batch. It also prints the shard total and the measured CPU and GPU utilisation
+(`/proc/stat`, `nvidia-smi`). Both go to `ROOT/grid/attack_timing/` under a new name per session.
+
+**Trainers** (`--trainers K`, the notebook's `TRAINERS`). The trainer process (aux set, inversion model, learned
+inverter: about 300 s per level-1 recording in the gate, against 12–36 s of TS-Inverse) is the bottleneck. K trainers
+deal the trainer's recordings out in turn. Every seed depends only on the recording, never on the process.
+`tests/test_grid.py::test_outputs_identical_with_1_and_2_trainers` shows bit-identical outputs and inversion models
+with 1 and 2 trainers on CPU, with one thread per process (multi-threaded CPU training is not bit-reproducible in any
+case; see "Attack speed"). Its cuda twin runs in the notebook's cell 2, and `TRAINERS > 1` is refused unless it passes.
+Both trainings (inversion model, learned inverter) and the aux gradients run on the GPU. The T4 runtime has 2 CPU cores
+for 2 workers + 1 trainer. Whether a second trainer helps was not measured: the default stays 1 until the measured
+utilisation of a grid session shows headroom.
+
+**Scoring and outputs** (all copied to Drive, under `ROOT/grid/`):
+
+| Path | What |
+|---|---|
+| `results/summary.md`, `summary.csv`, `per_house.csv`, `per_day.csv`, `per_window.csv` | `eval.score_all --blind same_date` over all 324 outputs. **Upper-bound scores**: the matching uses the true data (Hungarian; at level 3 also assigning windows to houses), as summary.md says. It also gives routine timing (rise/peak hours) and home/away balanced accuracy, attack and blind. Protection holds = improvement over blind ≤ 2 SE, for every score |
+| `results/fig_attack_vs_houses_{first,middle,last}.png` | Figure 1 (`eval.figures --positions`): one per attacked round, 1, (T+1)//2 and T, with T = T[n] for each n |
+| `results/fig_exposure.png`, `exposure.csv` | Figure 2 (`eval.exposure`): level-3 per-house exposure |
+| `results/forecast.{csv,md,tex}` | test MAE and RMSE, mean ± SE over k |
+| `results/privacy_table.csv`, `privacy.{csv,md,tex}` | zCDP totals (`train.accountant`) over T[n] rounds |
+| `results/running_cost{,_runs}.csv`, `running_cost.{md,tex}` | median `round_time_s` over rounds 2..T and bytes per house per round, per level and n, with the CPU model from the logs |
+| `results_extra/` | **Tier A extras** (`eval/grid_extra.py`, scoring only, labelled "extra", own `extra.tex`; never changes `results/`): (1) attacker-feasible scoring: pairing by the same-date guess, no house assignment at level 3, next to the best case; (2) noise audit: round-1 views, level 3 ε = 1 − ε = none and level 2 ε = 1 − ε = 8, measured spread against σ/n (+ SecAgg+ rounding) and \|σ₁ − σ₈\| (LocalDpMod's client-seeded draws are the same standard normals at both ε). It first checks that the same k has the same round-1 model, houses and dates, and stops if not; (3) exposure vs distinctiveness; (4) cost versus protection; (5) the slope of the gain over blind vs n at level 3, with its SE |
+| `attack_timing/` | per attack session: per-recording timing CSV and the utilisation summary |
+
 ## Devices
 
 **Training is always on CPU; only the attacks use a GPU.** `train.run.run` wraps the Flower simulation in
@@ -426,7 +523,8 @@ not compute. Three things remove it:
   `MyDrive/smart-meter-fl` (a Drive shortcut to the shared folder, named `smart-meter-fl`, in its own My Drive) and
   writes only its own recordings' files and its own aux cache (`aux_cache/shard{i}of{N}`). `eval.score_all` refuses
   to score while any recording lacks an output (`--only`, `--allow-missing` to narrow or override), and the
-  notebooks' scoring and gate cells wait until every output is in.
+  notebooks' scoring and gate cells wait until every output is in. This was the gate's layout. On non-owner accounts it broke, because a session cannot see the folders it
+  has just created. The full grid keeps every per-session file on local disk instead (see "Full grid").
 
 **Equivalence** (`tests/test_ts_inverse_batch.py`). In float64, batched and sequential agree at every one of 50
 steps, at every level (5 houses at levels 1–2; two stacked n = 5 recordings at level 3), to 1e-10 of each quantity's
@@ -488,7 +586,7 @@ changing σ changes only the noise. The dates are drawn from those valid for eve
 through `data.py`, on the train split.
 
 The set is seeded from `aux_seed(run_seed(n, nb), round)` and cached on disk (`--aux-cache DIR`, default
-`OUT/_aux_cache`; in Colab `MyDrive/smart-meter-fl/attacks/aux_cache`). The key is the recording name, level, C, σ,
+`OUT/_aux_cache`; in the gate `MyDrive/smart-meter-fl/attacks/aux_cache`, in the full grid local scratch). The key is the recording name, level, C, σ,
 n, aux size, seed, windows per house, lr and the aux version, so TS-Inverse and the learned inverter on one recording
 share one set, and changing σ (or anything else in the key) makes a new one. A set is about 0.17–0.3 GB (4096 ×
 10,416 float32 gradients plus the windows), about 34 GB for the 162-recording grid, so the Colab notebook runs both

@@ -16,6 +16,12 @@ COMPLETENESS
     --attacks (missing_outputs): with the attacks sharded over several Colab accounts (attacks.pipeline --shard),
     a missing file means a shard has not finished. --only STEM ... limits the check to those recordings (the
     level-1 gate's 27); --allow-missing scores whatever is there.
+    --drive-root ROOT: also refuse (exit 2) while drive_io.find_duplicates finds same-name copies under ROOT (the
+    shared Drive folder), and print their paths (the full grid, eval.grid score).
+
+UPPER BOUND
+    The matching sees the true windows (Hungarian on sMAPE; at level 3 it also assigns the windows to houses), which
+    a real attacker cannot do, so every score here is an upper bound on the attack (best case for the attacker).
 
 OUTPUTS (in --out)
     per_house.csv   one row per house per recording per attack (all scores)
@@ -152,18 +158,31 @@ def summarise(per_house, per_day):
     return pd.DataFrame(rows).sort_values(keys).reset_index(drop=True)
 
 
+NOTE = ("**Upper-bound scores.** Rebuilt windows are paired with the true windows by Hungarian matching on sMAPE "
+        "computed against the TRUE data (at level 3 the matching also assigns every rebuilt window to a house), which "
+        "a real attacker cannot do. Every attack score below is therefore an upper bound on what the attack recovers "
+        "(the best case for the attacker).\n\n"
+        "Blind guess: the attacker pool's mean day for the window's dates. Routine timing: morning-rise and "
+        "evening-peak error in hours (attack / blind). Home/away: balanced accuracy over days (attack / blind). "
+        "**Protection holds** when, for every score (sMAPE, rise, peak, home/away accuracy), the attack's mean "
+        "improvement over the blind guess, paired per house over all houses and neighbourhoods, is at most 2 standard "
+        "errors.\n\n")
+
+
 def to_markdown(summary):
-    cols = ["attack", "level", "eps", "n", "round", "smape_attack", "smape_blind",
-            "rise_err_attack", "peak_err_attack", "away_acc_attack", "protection_holds"]
     head = ["Attack", "Level", "ε", "Houses", "Round", "sMAPE attack (%)", "sMAPE blind (%)",
-            "Rise error (h)", "Peak error (h)", "Home/away acc.", "Protection holds"]
-    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
-    for _, r in summary[cols].iterrows():
+            "Improvement ± SE", "Rise error (h)", "Peak error (h)", "Home/away bal. acc.", "Protection holds"]
+    lines = [NOTE.rstrip("\n"), "", "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for _, r in summary.iterrows():
         eps = "none" if r["eps"] == 0 else f"{r['eps']:g}"
+        se = r["smape_se"]
         cells = [r["attack"], str(r["level"]), eps, str(r["n"]), str(r["round"]),
                  f"{r['smape_attack']:.1f}", f"{r['smape_blind']:.1f}",
-                 f"{r['rise_err_attack']:.2f}", f"{r['peak_err_attack']:.2f}",
-                 f"{r['away_acc_attack']:.2f}", "yes" if r["protection_holds"] else "no"]
+                 f"{r['smape_improvement']:.2f}" + ("" if pd.isna(se) else f" ± {se:.2f}"),
+                 f"{r['rise_err_attack']:.2f} / {r['rise_err_blind']:.2f}",
+                 f"{r['peak_err_attack']:.2f} / {r['peak_err_blind']:.2f}",
+                 f"{r['away_balanced_acc_attack']:.2f} / {r['away_balanced_acc_blind']:.2f}",
+                 "yes" if r["protection_holds"] else "no"]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -177,7 +196,16 @@ def main(argv=None):
     ap.add_argument("--only", nargs="+", default=None, metavar="STEM",
                     help="check completeness for these recordings only (default: every recording in --recordings)")
     ap.add_argument("--allow-missing", action="store_true", help="score even if some outputs are missing")
+    ap.add_argument("--drive-root", default=None, help="refuse while same-name duplicates exist under this folder")
     args = ap.parse_args(argv)
+
+    if args.drive_root is not None:
+        import drive_io
+        dups = drive_io.find_duplicates(args.drive_root)
+        if dups:
+            print(f"error: {len(dups)} same-name duplicate(s) under {args.drive_root}; not scoring. Delete the extra "
+                  "copies, wait 5 minutes, then score again:\n  " + "\n  ".join(dups), file=sys.stderr)
+            sys.exit(2)
 
     outs = sorted(glob.glob(os.path.join(args.attacks, "*__*.pt")))
     if not outs:
