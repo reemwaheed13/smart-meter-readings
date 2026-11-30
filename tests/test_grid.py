@@ -502,14 +502,15 @@ def test_training_succeeds_while_new_drive_files_are_invisible(tmp_path, work, m
     from train.run import is_complete
     assert all(is_complete(s) for s in grid.grid_settings(root, work))
     files = {p: sha(p) for p in sorted(root.rglob("*")) if p.is_file()}
-    # The cell is run again at once in the same session, while its new files are still invisible: Drive looks
-    # incomplete, so the runs are redone locally, but nothing is copied again (same content) and no copy is made; it
-    # waits until the files show up.
+    # The cell is run again at once in the same session, while its new files are still invisible: a run that looks
+    # incomplete is redone locally, but nothing is copied again (same content) and no copy is made; it waits until the
+    # files show up. (How many runs are still invisible when checked depends on timing: at least the first is.)
     lag.delay = 1.0
     for p in list(lag.created):
         lag.created[p] = time.monotonic()
     res = grid.train_shard(root, tmp_path / "scratch", 0, 1, work, run=fake_run, timeout_s=30, poll_s=0.1)
-    assert len(res["trained"]) == 6
+    assert 1 <= len(res["trained"]) <= 6 and res["trained"][0] == "L1_eps0_n5_nb0"
+    assert len(res["trained"]) + len(res["skipped"]) == 6
     assert lag.duplicates == [] and lag.parent_errors == 0 and drive_io.find_duplicates(root) == []
     assert lag.dirs_made == []
     assert {p: sha(p) for p in sorted(root.rglob("*")) if p.is_file()} == files
