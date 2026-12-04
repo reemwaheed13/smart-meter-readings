@@ -1,0 +1,38 @@
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{}
+\label{tab:forecast}
+\begin{tabular}{lllcc}
+\toprule
+L & $\varepsilon$ & $n$ & MAE (kWh) & RMSE (kWh) \\
+\midrule
+1 & -- & 5 & $0.173\pm0.031$ & $0.260\pm0.037$ \\
+1 & -- & 10 & $0.142\pm0.013$ & $0.249\pm0.028$ \\
+1 & -- & 20 & $0.248\pm0.066$ & $0.409\pm0.096$ \\
+\addlinespace[2pt]
+2 & 8 & 5 & $0.816\pm0.008$ & $1.011\pm0.037$ \\
+2 & 8 & 10 & $0.814\pm0.142$ & $0.977\pm0.170$ \\
+2 & 8 & 20 & $0.447\pm0.066$ & $0.627\pm0.057$ \\
+\addlinespace[2pt]
+2 & 1 & 5 & $2.303\pm0.186$ & $2.809\pm0.212$ \\
+2 & 1 & 10 & $1.694\pm0.149$ & $2.043\pm0.196$ \\
+2 & 1 & 20 & $1.268\pm0.047$ & $1.612\pm0.051$ \\
+\addlinespace[2pt]
+3 & none & 5 & $0.811\pm0.039$ & $1.015\pm0.067$ \\
+3 & none & 10 & $0.814\pm0.159$ & $0.983\pm0.185$ \\
+3 & none & 20 & $0.434\pm0.055$ & $0.612\pm0.051$ \\
+\addlinespace[2pt]
+3 & 8 & 5 & $0.823\pm0.034$ & $1.042\pm0.068$ \\
+3 & 8 & 10 & $0.824\pm0.159$ & $0.998\pm0.183$ \\
+3 & 8 & 20 & $0.434\pm0.055$ & $0.611\pm0.051$ \\
+\addlinespace[2pt]
+3 & 1 & 5 & $1.312\pm0.043$ & $1.699\pm0.131$ \\
+3 & 1 & 10 & $1.027\pm0.143$ & $1.271\pm0.171$ \\
+3 & 1 & 20 & $0.491\pm0.060$ & $0.669\pm0.052$ \\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\parbox{\columnwidth}{\scriptsize Test split; mean $\pm$ SE over the 3 neighbourhoods (3 runs) per setting.}
+\end{table}

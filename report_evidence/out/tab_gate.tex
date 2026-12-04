@@ -1,0 +1,23 @@
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{}
+\label{tab:gate}
+\begin{tabular}{lrrr}
+\toprule
+Level-1 gate & sMAPE (\%) & Gain $\pm$ SE & Count \\
+\midrule
+TS-Inverse & 45.7 & $29.7\pm0.9$ & 1260 \\
+Learned inverter & 60.1 & $15.4\pm0.9$ & 1260 \\
+Blind guess & 75.4 & -- & 1260 \\
+\midrule
+\multicolumn{4}{l}{\emph{Reproduction, batch 1 (sMAPE, 0--1 scale)}}\\
+ & Ours & Threshold & Pass \\
+Input & 6.49e-06 & 6.3e-05 & yes \\
+Target & 2.82e-06 & 2.5e-05 & yes \\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\parbox{\columnwidth}{\scriptsize 27 level-1 recordings (3 neighbourhoods $\times$ 3 attacked rounds per $n$); one value per matched house-window. Gain = blind $-$ attack, SE = sd$/\sqrt{\mathrm{count}}$. Attack scores are upper bounds (Hungarian matching on the true data). Reproduction threshold = 10$\times$ Meijer et al.\ Table II (FCN, London, batch 1).}
+\end{table}
