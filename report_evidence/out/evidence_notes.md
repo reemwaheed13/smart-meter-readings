@@ -21,6 +21,7 @@ All expected files are present: summary.md/.csv, per_house/per_day/per_window.cs
 | tab_forecast.tex | results/forecast.csv | `mae_kwh`, `mae_se`, `rmse_kwh`, `rmse_se` |
 | tab_privacy.tex | results/privacy.csv | `eps_per_round`, `n`, `T`, `sigma`, `eps_total` (level 2 rows = level 3 rows, asserted; level-3 'none' shown as ∞) |
 | tab_cost.tex | results/running_cost.csv | `runs`, `median_round_time_s`, `median_round_time_se`, `bytes_per_house` (/1000) |
+| tab_cost_of_protection.tex | results/forecast.csv + results/running_cost.csv | forecast: `mae_kwh`, `mae_se` per `level`, `eps`, `n` (5, 10, 20); running cost at `n` = 20: `median_round_time_s`, `median_round_time_se`, `bytes_per_house` (/1000), one value per `level` (pooled over eps, so L2 eps 1/8 and L3 eps 1/8/none share it). Same formats as tab_forecast.tex and tab_cost.tex; RMSE dropped |
 | tab_gate.tex | results/per_window.csv (level 1) + gate_level1.json | mean `smape_attack`, `smape_blind`, gain = blind − attack, SE = sd(ddof 1)/√count; `reproduction.input_smape`, `target_smape`, thresholds, pass flags |
 
 ## 2. Abstract claims

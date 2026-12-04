@@ -271,6 +271,31 @@ note = (r"Time: median over rounds $2..T$ of each run (round 1 is warm-up), mean
         r"(level-3 SE $<1$ byte).")
 write_tex("tab_cost.tex", table("tab:cost", "rrrcr", hdr, rows, note))
 
+# B+D. cost of protection: forecast MAE per n + running cost at n = 20 (same numbers and formats as B and D)
+rows = []
+for (lv, e), *_ in SETTINGS:
+    setting = "L1 (no protection)" if lv == 1 else (f"L{lv}, " + ("no noise" if e == 0 else rf"$\varepsilon={e:g}$"))
+    cells = []
+    for n in (5, 10, 20):
+        r = forecast[(forecast.level == lv) & (forecast.eps == e) & (forecast.n == n)].iloc[0]
+        cells.append(f"${r.mae_kwh:.3f}\\pm{r.mae_se:.3f}$")
+    c = cost[(cost.level == lv) & (cost.n == 20)].iloc[0]
+    cells.append(f"${c.median_round_time_s:.3f}\\pm{c.median_round_time_se:.3f}$")
+    cells.append(f"{c.bytes_per_house / 1000:.1f}")
+    rows.append(setting + " & " + " & ".join(cells) + r" \\")
+lines = [r"\begin{table*}[t]", r"\centering", r"\small", r"\caption{}", r"\label{tab:cost_protection}",
+         r"\begin{tabular}{lccccc}", r"\toprule",
+         r" & \multicolumn{3}{c}{Test MAE (kWh)} & \multicolumn{2}{c}{Running cost, $n=20$} \\",
+         r"\cmidrule(lr){2-4}\cmidrule(lr){5-6}",
+         r"Setting & $n=5$ & $n=10$ & $n=20$ & Time/round (s) & kB/house/round \\",
+         r"\midrule", *rows, r"\bottomrule", r"\end{tabular}", r"\par\smallskip",
+         r"\parbox{\textwidth}{\footnotesize MAE: test split, mean $\pm$ SE over the 3 neighbourhoods (3 runs) per setting. "
+         r"Time: median over rounds $2..T$ of each run (round 1 is warm-up), mean $\pm$ SE over all runs of that level at "
+         r"$n=20$ (all $\varepsilon$ and neighbourhoods pooled, so the rows of one level share the same value); CPU "
+         r"simulation (2-core Xeon, 2.2\,GHz). kB = $10^3$ bytes sent per house per round.}",
+         r"\end{table*}", ""]
+write_tex("tab_cost_of_protection.tex", "\n".join(lines))
+
 # E. gate
 l1 = per_window[per_window.level == 1]
 gate_rows = {}
@@ -405,6 +430,7 @@ md = ["# Evidence notes", "",
       "| tab_privacy.tex | results/privacy.csv | `eps_per_round`, `n`, `T`, `sigma`, `eps_total` (level 2 rows = level 3 rows, asserted; "
       "level-3 'none' shown as ∞) |",
       "| tab_cost.tex | results/running_cost.csv | `runs`, `median_round_time_s`, `median_round_time_se`, `bytes_per_house` (/1000) |",
+      "| tab_cost_of_protection.tex | results/forecast.csv + results/running_cost.csv | forecast: `mae_kwh`, `mae_se` per `level`, `eps`, `n` (5, 10, 20); running cost at `n` = 20: `median_round_time_s`, `median_round_time_se`, `bytes_per_house` (/1000), one value per `level` (pooled over eps, so L2 eps 1/8 and L3 eps 1/8/none share it). Same formats as tab_forecast.tex and tab_cost.tex; RMSE dropped |",
       "| tab_gate.tex | results/per_window.csv (level 1) + gate_level1.json | mean `smape_attack`, `smape_blind`, gain = blind − attack, "
       "SE = sd(ddof 1)/√count; `reproduction.input_smape`, `target_smape`, thresholds, pass flags |", "",
       "## 2. Abstract claims", "",

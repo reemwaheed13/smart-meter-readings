@@ -1,0 +1,22 @@
+\begin{table*}[t]
+\centering
+\small
+\caption{}
+\label{tab:cost_protection}
+\begin{tabular}{lccccc}
+\toprule
+ & \multicolumn{3}{c}{Test MAE (kWh)} & \multicolumn{2}{c}{Running cost, $n=20$} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+Setting & $n=5$ & $n=10$ & $n=20$ & Time/round (s) & kB/house/round \\
+\midrule
+L1 (no protection) & $0.173\pm0.031$ & $0.142\pm0.013$ & $0.248\pm0.066$ & $0.322\pm0.002$ & 42.0 \\
+L2, $\varepsilon=8$ & $0.816\pm0.008$ & $0.814\pm0.142$ & $0.447\pm0.066$ & $0.425\pm0.008$ & 42.8 \\
+L2, $\varepsilon=1$ & $2.303\pm0.186$ & $1.694\pm0.149$ & $1.268\pm0.047$ & $0.425\pm0.008$ & 42.8 \\
+L3, no noise & $0.811\pm0.039$ & $0.814\pm0.159$ & $0.434\pm0.055$ & $1.525\pm0.023$ & 87.3 \\
+L3, $\varepsilon=8$ & $0.823\pm0.034$ & $0.824\pm0.159$ & $0.434\pm0.055$ & $1.525\pm0.023$ & 87.3 \\
+L3, $\varepsilon=1$ & $1.312\pm0.043$ & $1.027\pm0.143$ & $0.491\pm0.060$ & $1.525\pm0.023$ & 87.3 \\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\parbox{\textwidth}{\footnotesize MAE: test split, mean $\pm$ SE over the 3 neighbourhoods (3 runs) per setting. Time: median over rounds $2..T$ of each run (round 1 is warm-up), mean $\pm$ SE over all runs of that level at $n=20$ (all $\varepsilon$ and neighbourhoods pooled, so the rows of one level share the same value); CPU simulation (2-core Xeon, 2.2\,GHz). kB = $10^3$ bytes sent per house per round.}
+\end{table*}
