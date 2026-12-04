@@ -2,11 +2,11 @@
 
 **Differential privacy and secure aggregation for smart-meter load forecasting, tested against time-series gradient inversion**
 
-*In one line:* we measure how much household load data an honest-but-curious Flower server can reconstruct from
-federated updates under no protection, local DP, and distributed DP with SecAgg+, in neighbourhoods of 5 to 20 houses.
+We measure how much household load data an honest-but-curious Flower server can reconstruct from
+federated updates under no protection, local DP, and distributed DP with SecAgg+, in neighbourhoods of 5 to 20 houses. Drive link for the results: https://drive.google.com/drive/u/0/folders/1XjBb1pi9bVoQrAl5BXxbvUSYT_JqJW4D
 
 CS 5803 Applied Cryptography · LUMS · Fall 2026
-Team: Reem, Shifa-e-Fatima · Supervisor: Dr. Ali
+Team: Reem, Shifa-e-Fatima 
 
 ---
 
@@ -20,10 +20,7 @@ readings. Each meter trains locally and sends only a **model update** to the ser
 a *gradient inversion attack* lets the server work backwards from an update and reconstruct the load curve that
 produced it.
 
-This project measures how well the two standard protections stop such attacks on realistic smart-meter data, in the
-small neighbourhoods (5 to 20 houses) where real deployments operate and where protection is most likely to break.
-
-## The two protections
+## Protections
 
 **Differential privacy (DP).** Each meter clips its model update and adds random noise to it before sending it.
 The noise is added to the **model update the meter sends**, not to each individual reading. The amount of noise is
@@ -31,8 +28,7 @@ set by a privacy budget ε: smaller ε means more noise, more privacy, and a les
 
 **Secure aggregation (SecAgg).** Each meter hides its update by adding random **masks** that are built to cancel out
 when the server adds all the updates together. The server therefore learns only the **total** of the neighbourhood's
-updates, never any single meter's update. This is not normal encryption: nothing is decrypted. The masks simply
-disappear in the sum.
+updates, never any single meter's update.
 
 **DP with SecAgg (distributed DP).** Because the server only sees the total, each meter needs to add only its
 **share** of the noise. The shares add up to the full amount of protection in the total.
@@ -47,8 +43,7 @@ disappear in the sum.
 
 ## What is new
 
-Combining DP and SecAgg to improve accuracy is already known, and FL with DP or SecAgg has been applied to household
-load forecasting in simulation (Delgado Fernández et al., 2021), but without attacks. This project contributes:
+ This project contributes:
 
 1. **Attacks built for time-series data.** We test each protection level against TS-Inverse (Meijer et al., 2025),
    a gradient inversion attack designed for time-series forecasting models, and against a learned inverter
@@ -194,14 +189,6 @@ here: the cost does not depend on the readings.
 ## Running in Colab
 
 `notebooks/colab_run.ipynb` does the whole Stage 4 check in one *Runtime → Run all*.
-
-**One-time setup: the GitHub token.** The repo may be private, so the notebook clones it with a token that it
-reads from a Colab secret. In Colab: left sidebar → key icon (*Secrets*) → *Add new secret*. Use the name
-`GH_TOKEN` and, as the value, a GitHub personal access token with read access to
-`reemwaheed13/smart-meter-readings` (a fine-grained token with *Contents: read-only* is enough). Then switch on
-*Notebook access*. The notebook never prints the token, and it doesn't keep it in the clone's git remote. If the
-secret is missing, the clone cell prints these instructions and tries an anonymous clone, which works only for a
-public repo.
 
 **Run all.** The cells, in order:
 
@@ -825,8 +812,6 @@ python -m eval.forecast_table      # logs/*_test.json -> results/forecast.md, fo
   Cortex-M33 development kit) and measuring time, memory and energy, including key agreement.
 - **Side channels:** whether power or timing measurements of the on-device noise and mask generation leak the
   values the protection depends on.
-
-These are planned as a follow-up directed research project.
 
 ## Key references
 
