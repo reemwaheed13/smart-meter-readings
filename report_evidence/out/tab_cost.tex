@@ -1,0 +1,26 @@
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{}
+\label{tab:cost}
+\begin{tabular}{rrrcr}
+\toprule
+L & $n$ & Runs & Time/round (s) & kB/house/round \\
+\midrule
+1 & 5 & 3 & $0.129\pm0.016$ & 42.0 \\
+1 & 10 & 3 & $0.217\pm0.001$ & 42.0 \\
+1 & 20 & 3 & $0.322\pm0.002$ & 42.0 \\
+\addlinespace[2pt]
+2 & 5 & 6 & $0.213\pm0.001$ & 42.8 \\
+2 & 10 & 6 & $0.240\pm0.017$ & 42.8 \\
+2 & 20 & 6 & $0.425\pm0.008$ & 42.8 \\
+\addlinespace[2pt]
+3 & 5 & 9 & $0.694\pm0.011$ & 87.3 \\
+3 & 10 & 9 & $1.023\pm0.032$ & 87.3 \\
+3 & 20 & 9 & $1.525\pm0.023$ & 87.3 \\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\parbox{\columnwidth}{\scriptsize Time: median over rounds $2..T$ of each run (round 1 is warm-up), mean $\pm$ SE over runs (all $\varepsilon$ and neighbourhoods); CPU simulation (2-core Xeon, 2.2\,GHz). kB = $10^3$ bytes sent per house per round (level-3 SE $<1$ byte).}
+\end{table}

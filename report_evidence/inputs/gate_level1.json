@@ -1,0 +1,62 @@
+{
+ "pass": true,
+ "reproduction": {
+  "pass": true,
+  "row": "table2_config",
+  "factor": 10.0,
+  "input_threshold": 6.3e-05,
+  "target_threshold": 2.5e-05,
+  "input_smape": 6.494389570387548e-06,
+  "target_smape": 2.818996395838549e-06,
+  "reason": null,
+  "input_pass": true,
+  "target_pass": true
+ },
+ "inverter_vs_blind": {
+  "pass": true,
+  "mean": 15.353012961321529,
+  "se": 0.8893484869145909,
+  "ratio": 17.263213675199026,
+  "count": 1260,
+  "missing": [],
+  "reason": null
+ },
+ "calibration": {
+  "lr": 0.3,
+  "T": {
+   "5": 21,
+   "10": 25,
+   "20": 29
+  },
+  "C": 0.04143312152
+ },
+ "recordings": [
+  "L1_eps0_n5_nb0_r1.pt",
+  "L1_eps0_n5_nb0_r11.pt",
+  "L1_eps0_n5_nb0_r21.pt",
+  "L1_eps0_n5_nb1_r1.pt",
+  "L1_eps0_n5_nb1_r11.pt",
+  "L1_eps0_n5_nb1_r21.pt",
+  "L1_eps0_n5_nb2_r1.pt",
+  "L1_eps0_n5_nb2_r11.pt",
+  "L1_eps0_n5_nb2_r21.pt",
+  "L1_eps0_n10_nb0_r1.pt",
+  "L1_eps0_n10_nb0_r13.pt",
+  "L1_eps0_n10_nb0_r25.pt",
+  "L1_eps0_n10_nb1_r1.pt",
+  "L1_eps0_n10_nb1_r13.pt",
+  "L1_eps0_n10_nb1_r25.pt",
+  "L1_eps0_n10_nb2_r1.pt",
+  "L1_eps0_n10_nb2_r13.pt",
+  "L1_eps0_n10_nb2_r25.pt",
+  "L1_eps0_n20_nb0_r1.pt",
+  "L1_eps0_n20_nb0_r15.pt",
+  "L1_eps0_n20_nb0_r29.pt",
+  "L1_eps0_n20_nb1_r1.pt",
+  "L1_eps0_n20_nb1_r15.pt",
+  "L1_eps0_n20_nb1_r29.pt",
+  "L1_eps0_n20_nb2_r1.pt",
+  "L1_eps0_n20_nb2_r15.pt",
+  "L1_eps0_n20_nb2_r29.pt"
+ ]
+}
